@@ -265,7 +265,7 @@ func NewServer(cfg *config.Config, certBundle *certmgr.CertificateBundle, optFns
 	if opts.wireGuardEnabledSet && cfg.Proxy.WireGuard != nil {
 		cfg.Proxy.WireGuard.Enabled = wireGuardEnabled
 	}
-	wireGuardRelayEnabled, wireGuardInterfacePrefix, wireGuardListenPortBase, wireGuardKeyDir, wireGuardPublicEndpoint, wireGuardForwarderStrategy, wireGuardDefaultPeerRate, wireGuardDefaultPeerCeil :=
+	wireGuardRelayEnabled, wireGuardInterfacePrefix, wireGuardListenPortBase, wireGuardKeyDir, wireGuardPublicEndpoint, wireGuardDefaultPeerRate, wireGuardDefaultPeerCeil :=
 		resolveWireGuardRelaySettings(cfg, opts)
 	eagerStartHTTPProxy := cfg.Proxy.HTTP.EagerStart
 	if opts.eagerStartHTTPProxySet {
@@ -287,23 +287,22 @@ func NewServer(cfg *config.Config, certBundle *certmgr.CertificateBundle, optFns
 		UDPPortMax:     int(resourceCfg.UDPPortMax),
 
 		// Proxy specific
-		HTTPProxyEnabled:           httpProxyEnabled,
-		HTTPProxyAddr:              httpAddr,
-		HTTPProxyTimeout:           httpTimeout,
-		HTTPBufferSize:             httpBufferSize,
-		HTTPBufferLock:             httpBufferLock,
-		EagerStartHTTPProxy:        eagerStartHTTPProxy,
-		TCPProxyEnabled:            tcpProxyEnabled,
-		UDPProxyEnabled:            udpProxyEnabled,
-		WireGuardEnabled:           wireGuardEnabled,
-		WireGuardRelayEnabled:      wireGuardRelayEnabled,
-		WireGuardInterfacePrefix:   wireGuardInterfacePrefix,
-		WireGuardListenPortBase:    wireGuardListenPortBase,
-		WireGuardKeyDir:            wireGuardKeyDir,
-		WireGuardPublicEndpoint:    wireGuardPublicEndpoint,
-		WireGuardForwarderStrategy: wireGuardForwarderStrategy,
-		WireGuardDefaultPeerRate:   wireGuardDefaultPeerRate,
-		WireGuardDefaultPeerCeil:   wireGuardDefaultPeerCeil,
+		HTTPProxyEnabled:         httpProxyEnabled,
+		HTTPProxyAddr:            httpAddr,
+		HTTPProxyTimeout:         httpTimeout,
+		HTTPBufferSize:           httpBufferSize,
+		HTTPBufferLock:           httpBufferLock,
+		EagerStartHTTPProxy:      eagerStartHTTPProxy,
+		TCPProxyEnabled:          tcpProxyEnabled,
+		UDPProxyEnabled:          udpProxyEnabled,
+		WireGuardEnabled:         wireGuardEnabled,
+		WireGuardRelayEnabled:    wireGuardRelayEnabled,
+		WireGuardInterfacePrefix: wireGuardInterfacePrefix,
+		WireGuardListenPortBase:  wireGuardListenPortBase,
+		WireGuardKeyDir:          wireGuardKeyDir,
+		WireGuardPublicEndpoint:  wireGuardPublicEndpoint,
+		WireGuardDefaultPeerRate: wireGuardDefaultPeerRate,
+		WireGuardDefaultPeerCeil: wireGuardDefaultPeerCeil,
 
 		// Status Manager
 		EdgeID:    cfg.Node.ID,
@@ -314,6 +313,7 @@ func NewServer(cfg *config.Config, certBundle *certmgr.CertificateBundle, optFns
 	}
 	if cfg.Proxy.WireGuard != nil {
 		channelCfg.WireGuardPathCoordination = cfg.Proxy.WireGuard.PathCoordination
+		channelCfg.WireGuardPcapDir = strings.TrimSpace(cfg.Proxy.WireGuard.PcapDir)
 	}
 
 	iceEnabled := cfg.Proxy.ICE.Enabled
@@ -411,9 +411,9 @@ func NewServer(cfg *config.Config, certBundle *certmgr.CertificateBundle, optFns
 func resolveWireGuardRelaySettings(
 	cfg *config.Config,
 	opts serverOptions,
-) (relayEnabled bool, interfacePrefix string, listenPortBase int, keyDir string, publicEndpoint string, forwarderStrategy string, defaultPeerRate uint64, defaultPeerCeil uint64) {
+) (relayEnabled bool, interfacePrefix string, listenPortBase int, keyDir string, publicEndpoint string, defaultPeerRate uint64, defaultPeerCeil uint64) {
 	if cfg == nil || cfg.Proxy.WireGuard == nil {
-		return false, "", 0, "", "", "", 0, 0
+		return false, "", 0, "", "", 0, 0
 	}
 
 	relayEnabled = cfg.Proxy.WireGuard.RelayEnabled
@@ -421,11 +421,10 @@ func resolveWireGuardRelaySettings(
 	listenPortBase = cfg.Proxy.WireGuard.ListenPortBase
 	keyDir = strings.TrimSpace(cfg.Proxy.WireGuard.KeyDir)
 	publicEndpoint = strings.TrimSpace(cfg.Proxy.WireGuard.PublicEndpoint)
-	forwarderStrategy = strings.TrimSpace(cfg.Proxy.WireGuard.ForwarderStrategy)
 	defaultPeerRate = cfg.Proxy.WireGuard.DefaultPeerRate
 	defaultPeerCeil = cfg.Proxy.WireGuard.DefaultPeerCeil
 	if publicEndpoint != "" {
-		return relayEnabled, interfacePrefix, listenPortBase, keyDir, publicEndpoint, forwarderStrategy, defaultPeerRate, defaultPeerCeil
+		return relayEnabled, interfacePrefix, listenPortBase, keyDir, publicEndpoint, defaultPeerRate, defaultPeerCeil
 	}
 
 	if opts.nodePublicAddress != nil && strings.TrimSpace(*opts.nodePublicAddress) != "" {
@@ -434,7 +433,7 @@ func resolveWireGuardRelaySettings(
 		publicEndpoint = strings.TrimSpace(cfg.Node.PublicAddress)
 	}
 
-	return relayEnabled, interfacePrefix, listenPortBase, keyDir, publicEndpoint, forwarderStrategy, defaultPeerRate, defaultPeerCeil
+	return relayEnabled, interfacePrefix, listenPortBase, keyDir, publicEndpoint, defaultPeerRate, defaultPeerCeil
 }
 
 // SetPairTokenVerifier wires a pairing token verifier into the server.
@@ -794,7 +793,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 		deviceID,
 		hostname,
 	)
-	negotiation, compatible := negotiateSessionProtocol(protocol, tlsConn, authReq, s.resolveSupportedAuthFeatures())
+	negotiation, compatible := negotiateSessionProtocol(protocol, tlsConn, authReq, s.resolveSupportedAuthFeatures(), requiredClientCapabilities())
 	if !compatible {
 		return
 	}

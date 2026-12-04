@@ -16,6 +16,8 @@ const (
 	CompatibilityReasonCodeINCOMPATIBLE_P2P_REQUIRED_BUT_UNSUPPORTED CompatibilityReasonCode = 2003
 	CompatibilityReasonCodeINCOMPATIBLE_POLICY_BLOCKED               CompatibilityReasonCode = 2004
 	CompatibilityReasonCodeINCOMPATIBLE_SECURITY_BASELINE            CompatibilityReasonCode = 2005
+	CompatibilityReasonCodeINCOMPATIBLE_CAPABILITY_MISSING           CompatibilityReasonCode = 2006
+	CompatibilityReasonCodeINCOMPATIBLE_CLIENT_VERSION_TOO_OLD       CompatibilityReasonCode = 2007
 )
 
 var EnumNamesCompatibilityReasonCode = map[CompatibilityReasonCode]string{
@@ -28,6 +30,8 @@ var EnumNamesCompatibilityReasonCode = map[CompatibilityReasonCode]string{
 	CompatibilityReasonCodeINCOMPATIBLE_P2P_REQUIRED_BUT_UNSUPPORTED: "INCOMPATIBLE_P2P_REQUIRED_BUT_UNSUPPORTED",
 	CompatibilityReasonCodeINCOMPATIBLE_POLICY_BLOCKED:               "INCOMPATIBLE_POLICY_BLOCKED",
 	CompatibilityReasonCodeINCOMPATIBLE_SECURITY_BASELINE:            "INCOMPATIBLE_SECURITY_BASELINE",
+	CompatibilityReasonCodeINCOMPATIBLE_CAPABILITY_MISSING:           "INCOMPATIBLE_CAPABILITY_MISSING",
+	CompatibilityReasonCodeINCOMPATIBLE_CLIENT_VERSION_TOO_OLD:       "INCOMPATIBLE_CLIENT_VERSION_TOO_OLD",
 }
 
 var EnumValuesCompatibilityReasonCode = map[string]CompatibilityReasonCode{
@@ -40,6 +44,8 @@ var EnumValuesCompatibilityReasonCode = map[string]CompatibilityReasonCode{
 	"INCOMPATIBLE_P2P_REQUIRED_BUT_UNSUPPORTED": CompatibilityReasonCodeINCOMPATIBLE_P2P_REQUIRED_BUT_UNSUPPORTED,
 	"INCOMPATIBLE_POLICY_BLOCKED":               CompatibilityReasonCodeINCOMPATIBLE_POLICY_BLOCKED,
 	"INCOMPATIBLE_SECURITY_BASELINE":            CompatibilityReasonCodeINCOMPATIBLE_SECURITY_BASELINE,
+	"INCOMPATIBLE_CAPABILITY_MISSING":           CompatibilityReasonCodeINCOMPATIBLE_CAPABILITY_MISSING,
+	"INCOMPATIBLE_CLIENT_VERSION_TOO_OLD":       CompatibilityReasonCodeINCOMPATIBLE_CLIENT_VERSION_TOO_OLD,
 }
 
 func (v CompatibilityReasonCode) String() string {

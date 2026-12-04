@@ -132,6 +132,7 @@ type HandlerCoordinator interface {
 	UpdateRelayMode(networkID string, mode RelayMode) error
 	UpdateMemberIP(memberID, newIP string) error
 	UpdateMember(memberID, newIP, newHostname string) error
+	UpdateMemberIngress(memberID string, entries []IngressPrefix) error
 	SuggestCIDRs(existingCIDRs []string) []string
 	StoreLANEndpoint(networkID, publicKey string, candidates []string) bool
 	GetLANPeerEndpointsForClient(networkID, requesterPublicKey string) map[string]string
@@ -365,25 +366,10 @@ func (h *WireGuardHandler) HandleCreateNetwork(
 	builder := flatbuffers.NewBuilder(1024)
 
 	var networkIDOffset, errorMsgOffset, relayNodeOffset flatbuffers.UOffsetT
-	var suggestedCidrsOffset flatbuffers.UOffsetT
 	errorCode := uint32(1)
 	if err != nil {
 		logger.Errorf("create network failed: %v", err)
 		errorMsgOffset = builder.CreateString(err.Error())
-		if conflict := AsCIDRConflict(err); conflict != nil {
-			errorCode = 2 // CIDR_CONFLICT
-			if len(conflict.SuggestedCIDRs) > 0 {
-				cidrOffsets := make([]flatbuffers.UOffsetT, len(conflict.SuggestedCIDRs))
-				for i, c := range conflict.SuggestedCIDRs {
-					cidrOffsets[i] = builder.CreateString(c)
-				}
-				fbMsg.WGCreateNetworkResponseStartSuggestedCidrsVector(builder, len(cidrOffsets))
-				for i := len(cidrOffsets) - 1; i >= 0; i-- {
-					builder.PrependUOffsetT(cidrOffsets[i])
-				}
-				suggestedCidrsOffset = builder.EndVector(len(cidrOffsets))
-			}
-		}
 	} else {
 		networkIDOffset = builder.CreateString(network.ID)
 		if relayInfo != nil {
@@ -430,9 +416,6 @@ func (h *WireGuardHandler) HandleCreateNetwork(
 	} else {
 		fbMsg.WGCreateNetworkResponseAddErrorCode(builder, errorCode)
 		fbMsg.WGCreateNetworkResponseAddErrorMessage(builder, errorMsgOffset)
-		if suggestedCidrsOffset != 0 {
-			fbMsg.WGCreateNetworkResponseAddSuggestedCidrs(builder, suggestedCidrsOffset)
-		}
 	}
 	respBodyOffset := fbMsg.WGCreateNetworkResponseEnd(builder)
 
@@ -1737,6 +1720,29 @@ func (h *WireGuardHandler) HandleUpdateNetworkCIDR(
 	return nil
 }
 
+// parseIngressPrefixEntries reads the optional ingress_prefixes vector from an
+// update request. Validation happens later in the member manager.
+func parseIngressPrefixEntries(req *fbMsg.WGUpdateMemberRequest) []IngressPrefix {
+	count := req.IngressPrefixesLength()
+	if count == 0 {
+		return nil
+	}
+	entries := make([]IngressPrefix, 0, count)
+	var item fbMsg.IngressPrefixV1
+	for i := 0; i < count; i++ {
+		if !req.IngressPrefixes(&item, i) {
+			continue
+		}
+		entries = append(entries, IngressPrefix{
+			Prefix: string(item.Prefix()),
+			Kind:   item.Kind(),
+			Mode:   item.Mode(),
+			Note:   string(item.Note()),
+		})
+	}
+	return entries
+}
+
 func (h *WireGuardHandler) HandleUpdateMember(
 	ctx HandlerSession,
 	msg *fbMsg.Message,
@@ -1753,15 +1759,27 @@ func (h *WireGuardHandler) HandleUpdateMember(
 	memberID := string(req.MemberId())
 	newIP := string(req.NewIp())
 	newHostname := string(req.NewHostname())
+	replaceIngress := req.ReplaceIngress()
 
-	logger.Infof("handle update member: network_id=%s, member_id=%s, new_ip=%s, new_hostname=%s", networkID, memberID, newIP, newHostname)
+	logger.Infof("handle update member: network_id=%s, member_id=%s, new_ip=%s, new_hostname=%s, replace_ingress=%t", networkID, memberID, newIP, newHostname, replaceIngress)
 
 	if authErr := h.verifyNetworkOwner(networkID, ctx.UserID); authErr != nil {
 		logger.Warnf("update member denied: network=%s user=%s err=%v", networkID, ctx.UserID, authErr)
 		return authErr
 	}
 
-	err := h.coordinator.UpdateMember(memberID, newIP, newHostname)
+	// 省略 replace_ingress 时向量被忽略（FlatBuffers 无法区分省略与空向量）；
+	// 显式 replace_ingress=true 且向量为空表示清空全部声明。
+	var err error
+	if strings.TrimSpace(newIP) != "" || strings.TrimSpace(newHostname) != "" {
+		err = h.coordinator.UpdateMember(memberID, newIP, newHostname)
+	}
+	if err == nil && replaceIngress {
+		err = h.coordinator.UpdateMemberIngress(memberID, parseIngressPrefixEntries(&req))
+	}
+	if err == nil && strings.TrimSpace(newIP) == "" && strings.TrimSpace(newHostname) == "" && !replaceIngress {
+		err = fmt.Errorf("no fields to update for member %s", memberID)
+	}
 
 	builder := flatbuffers.NewBuilder(512)
 	var networkIDOffset, memberIDOffset, newIPOffset, newHostnameOffset, errorMsgOffset flatbuffers.UOffsetT

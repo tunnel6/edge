@@ -33,7 +33,7 @@ func TestAllocateInterfaceListenPortUsesDefaultBase(t *testing.T) {
 	}
 }
 
-func TestObservationSourcePinsCurrentInterfaceWithoutWGIO(t *testing.T) {
+func TestObservationSourcePinsCurrentInterfaceWithoutNetworkIO(t *testing.T) {
 	m := &linuxRelayManager{interfaces: map[string]*networkInterface{"net": {Generation: "generation-1"}}}
 	if err := m.observations.publish("net", "generation-1"); err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestObservationSourcePinsCurrentInterfaceWithoutWGIO(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Holding the kernel-operation mutex does not block source validation or
-	// retirement. No netlink/wgctrl/forwarder is invoked in this test.
+	// retirement. No socket, switch or kernel call is invoked in this test.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.WithCurrentObservation(sample, func() error { return nil }); err != nil {

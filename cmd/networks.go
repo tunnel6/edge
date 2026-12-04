@@ -470,16 +470,23 @@ func runNetworksInfo(cmd *cobra.Command, args []string) error {
 		fmt.Printf("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
 		fmt.Printf("Interface:     %s\n", dashIfEmpty(fmt.Sprintf("%v", runtime["interface_name"])))
 		fmt.Printf("Strategy:      %s\n", dashIfEmpty(fmt.Sprintf("%v", runtime["forwarder_strategy"])))
-		if rtID, ok := runtime["route_table_id"].(float64); ok && rtID > 0 {
-			fmt.Printf("Route Table:   %.0f (allocated)\n", rtID)
-		} else {
-			fmt.Printf("Route Table:   - (not allocated)\n")
-		}
 		if fwd, ok := runtime["forwarded"].(float64); ok {
 			fmt.Printf("Forwarded:     %.0f pkts\n", fwd)
 		}
 		if drp, ok := runtime["dropped"].(float64); ok {
 			fmt.Printf("Dropped:       %.0f pkts\n", drp)
+		}
+		if reasons, ok := runtime["dropped_by_reason"].(map[string]interface{}); ok && len(reasons) > 0 {
+			keys := make([]string, 0, len(reasons))
+			for reason := range reasons {
+				keys = append(keys, reason)
+			}
+			sort.Strings(keys)
+			for _, reason := range keys {
+				if n, ok := reasons[reason].(float64); ok && n > 0 {
+					fmt.Printf("  %-14s %.0f pkts\n", reason+":", n)
+				}
+			}
 		}
 		// Show configured rate limits summary.
 		if rl := extractRateLimits(runtime); len(rl) > 0 {

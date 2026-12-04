@@ -247,8 +247,8 @@ func (o *Owner) handleClientReport(sender types.SessionIdentity, r *fb.WGPathRep
 		if p.TargetPath == fb.WGPathTypeRELAY {
 			owner = scope.RelayPublicKey
 		}
-		if r.ActualPath != p.TargetPath || r.ActualOwnerPublicKey != owner || !ownsHost(r.ActualAllowedIps, other.AssignedIp) || !reflect.DeepEqual(r.AppliedVersion, p.Version) {
-			return fmt.Errorf("WG applied report has wrong path/owner/routes/version")
+		if r.ActualPath != p.TargetPath || r.ActualOwnerPublicKey != owner || !confirmsEndpoint(r) || !reflect.DeepEqual(r.AppliedVersion, p.Version) {
+			return fmt.Errorf("WG applied report has wrong path/owner/endpoint/version")
 		}
 		if p.ModeSetting != nil && !sameMode(p.ModeSetting, r.SavedMode) {
 			return fmt.Errorf("WG applied mode not saved")
@@ -271,6 +271,14 @@ func (o *Owner) handleClientReport(sender types.SessionIdentity, r *fb.WGPathRep
 		t.state.Deadline, t.transactionUntil = time.Time{}, time.Time{}
 	}
 	return nil
+}
+
+// confirmsEndpoint verifies that the readback names a concrete owner endpoint
+// instead of a route set. In the switch data plane every member keeps its
+// identity /32 on its own peer, so AllowedIPs are constant and cannot prove
+// which path was installed; the endpoint plus owner key do.
+func confirmsEndpoint(r *fb.WGPathReportT) bool {
+	return r != nil && validEndpoint(r.ActualEndpoint)
 }
 
 func (c *Coordinator) clientTick(t *transaction, now time.Time) {

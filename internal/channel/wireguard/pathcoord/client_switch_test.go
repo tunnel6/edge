@@ -82,11 +82,7 @@ func switchReport(t *testing.T, o *Owner, id string, kind fb.WGPathReportKind) *
 	p := switchSnapshot(t, o).Plan
 	r := &fb.WGPathReportT{Version: cloneVersion(p.Version), CommandId: p.CommandId, MemberId: id, Kind: kind, SavedMode: cloneMode(p.ModeSetting)}
 	if kind == fb.WGPathReportKindAPPLIED {
-		other := p.MemberB
-		if id == "b" {
-			other = p.MemberA
-		}
-		r.ActualAllowedIps = []string{other.AssignedIp + "/32"}
+		r.ActualEndpoint = "192.0.2.10:51820"
 		r.ActualPath = p.TargetPath
 		r.AppliedVersion = cloneVersion(p.Version)
 		r.ActualOwnerPublicKey = p.MemberB.PublicKey
@@ -278,9 +274,9 @@ func TestClientAppliedEvidenceIsValidatedBeforeMutation(t *testing.T) {
 	p := switchSnapshot(t, o).Plan
 	r := &fb.WGPathReportT{Version: cloneVersion(p.Version), AppliedVersion: cloneVersion(p.Version), CommandId: p.CommandId, MemberId: "a", Kind: fb.WGPathReportKindAPPLIED, ActualPath: p.TargetPath, ActualOwnerPublicKey: p.MemberB.PublicKey, SavedMode: cloneMode(p.ModeSetting)}
 	if err := o.HandlePathControl(senderFor("a"), ControlMessage{Report: r}); err == nil {
-		t.Fatal("APPLIED without the peer route was accepted")
+		t.Fatal("APPLIED without the installed endpoint was accepted")
 	}
-	r.ActualAllowedIps = []string{p.MemberB.AssignedIp + "/32"}
+	r.ActualEndpoint = "192.0.2.20:51820"
 	r.SavedMode = nil
 	if err := o.HandlePathControl(senderFor("a"), ControlMessage{Report: r}); err == nil {
 		t.Fatal("APPLIED without saved user policy was accepted")

@@ -304,6 +304,33 @@ func buildWGNetworkMemberOffsets(
 			}
 		}
 
+		// Every stored declaration is published: the Edge only persists entries
+		// that passed validation, so the snapshot is the full declared set.
+		ingressOffsets := make([]flatbuffers.UOffsetT, 0, len(member.IngressPrefixes))
+		for _, ingress := range member.IngressPrefixes {
+			prefixOffset := builder.CreateString(ingress.Prefix)
+			ingressNoteOffset := flatbuffers.UOffsetT(0)
+			if ingress.Note != "" {
+				ingressNoteOffset = builder.CreateString(ingress.Note)
+			}
+			fbMsg.IngressPrefixV1Start(builder)
+			fbMsg.IngressPrefixV1AddPrefix(builder, prefixOffset)
+			fbMsg.IngressPrefixV1AddKind(builder, ingress.Kind)
+			fbMsg.IngressPrefixV1AddMode(builder, ingress.Mode)
+			if ingressNoteOffset != 0 {
+				fbMsg.IngressPrefixV1AddNote(builder, ingressNoteOffset)
+			}
+			ingressOffsets = append(ingressOffsets, fbMsg.IngressPrefixV1End(builder))
+		}
+		ingressVectorOffset := flatbuffers.UOffsetT(0)
+		if len(ingressOffsets) > 0 {
+			fbMsg.WGNetworkMemberInfoStartIngressPrefixesVector(builder, len(ingressOffsets))
+			for i := len(ingressOffsets) - 1; i >= 0; i-- {
+				builder.PrependUOffsetT(ingressOffsets[i])
+			}
+			ingressVectorOffset = builder.EndVector(len(ingressOffsets))
+		}
+
 		fbMsg.WGNetworkMemberInfoStart(builder)
 		fbMsg.WGNetworkMemberInfoAddMemberId(builder, memberIDOffset)
 		fbMsg.WGNetworkMemberInfoAddNetworkId(builder, networkIDOffset)
@@ -324,6 +351,9 @@ func buildWGNetworkMemberOffsets(
 		fbMsg.WGNetworkMemberInfoAddObservedAt(builder, toMillis(member.ObservedAt))
 		if generationOffset != 0 {
 			fbMsg.WGNetworkMemberInfoAddMembershipGeneration(builder, generationOffset)
+		}
+		if ingressVectorOffset != 0 {
+			fbMsg.WGNetworkMemberInfoAddIngressPrefixes(builder, ingressVectorOffset)
 		}
 		offsets = append(offsets, fbMsg.WGNetworkMemberInfoEnd(builder))
 	}

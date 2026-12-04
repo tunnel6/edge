@@ -2,13 +2,10 @@ package wireguard
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"time"
-
-	"icool.io/yat/edge/internal/channel/wireguard/relay"
 )
 
 // Create
@@ -17,11 +14,10 @@ import (
 // Status
 
 type NetworkManager struct {
-	pathSources      pathSourceGate
-	networks         map[string]*Network // networkID -> Network
-	mu               sync.RWMutex
-	storage          Storage
-	forbiddenSubnets []net.IPNet
+	pathSources pathSourceGate
+	networks    map[string]*Network // networkID -> Network
+	mu          sync.RWMutex
+	storage     Storage
 }
 
 // Create
@@ -37,43 +33,12 @@ func (m *NetworkManager) SetStorage(s Storage) {
 	m.storage = s
 }
 
-// SetForbiddenSubnets injects the edge's local physical subnets so that
-// CreateNetwork can reject CIDRs that would conflict with the host's own
-// network interfaces.
-func (m *NetworkManager) SetForbiddenSubnets(subnets []net.IPNet) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.forbiddenSubnets = subnets
-}
-
-// CIDRConflictError is returned when a user-provided CIDR overlaps with the
-// edge's local physical subnets. It carries suggested alternatives.
-type CIDRConflictError struct {
-	CIDR            string
-	ConflictingWith string
-	SuggestedCIDRs  []string
-}
-
-func (e *CIDRConflictError) Error() string {
-	return fmt.Sprintf("CIDR %s conflicts with %s", e.CIDR, e.ConflictingWith)
-}
-
-// IsCIDRConflict reports whether err is a *CIDRConflictError.
-func IsCIDRConflict(err error) bool {
-	var target *CIDRConflictError
-	return errors.As(err, &target)
-}
-
-// AsCIDRConflict returns the *CIDRConflictError if err is one, or nil.
-func AsCIDRConflict(err error) *CIDRConflictError {
-	var target *CIDRConflictError
-	if errors.As(err, &target) {
-		return target
-	}
-	return nil
-}
-
 // Create
+// Status
+
+// CreateNetworkRequest describes a new network. Each network gets its own
+// session switch and socket, so CIDRs may overlap between networks; only the
+// members inside one network must agree on their addresses.
 type CreateNetworkRequest struct {
 	ID                string
 	Name              string
@@ -113,21 +78,6 @@ func (m *NetworkManager) createNetwork(req *CreateNetworkRequest) (*Network, err
 		return nil, fmt.Errorf("CIDR cannot be empty")
 	}
 
-	// Check CIDR uniqueness against existing networks (overlap, not just exact match).
-	for _, n := range m.networks {
-		if relay.CIDROverlaps(n.CIDR, req.CIDR) {
-			return nil, &CIDRConflictError{
-				CIDR:            req.CIDR,
-				ConflictingWith: fmt.Sprintf("existing network %s (CIDR %s)", n.ID, n.CIDR),
-			}
-		}
-	}
-
-	// Check CIDR against edge local physical subnets.
-	if conflict := m.checkCIDRAgainstLocalSubnetsLocked(req.CIDR); conflict != nil {
-		return nil, conflict
-	}
-
 	now := time.Now()
 	network := &Network{
 		ID:                 req.ID,
@@ -151,32 +101,6 @@ func (m *NetworkManager) createNetwork(req *CreateNetworkRequest) (*Network, err
 		}
 	}
 	return network, nil
-}
-
-// checkCIDRAgainstLocalSubnetsLocked returns a *CIDRConflictError if the given
-// CIDR overlaps with any of the edge's local physical subnets.
-// The caller must hold m.mu (read or write).
-func (m *NetworkManager) checkCIDRAgainstLocalSubnetsLocked(cidr string) *CIDRConflictError {
-	_, candidateNet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return nil // invalid CIDR is caught elsewhere
-	}
-
-	for _, subnet := range m.forbiddenSubnets {
-		if subnet.Contains(candidateNet.IP) || candidateNet.Contains(subnet.IP) {
-			// Build existing CIDR list for suggestions.
-			existing := make([]string, 0, len(m.networks))
-			for _, n := range m.networks {
-				existing = append(existing, n.CIDR)
-			}
-			return &CIDRConflictError{
-				CIDR:            cidr,
-				ConflictingWith: subnet.String(),
-				SuggestedCIDRs:  relay.GenerateSuggestedCIDRs(m.forbiddenSubnets, existing),
-			}
-		}
-	}
-	return nil
 }
 
 // Get
@@ -333,19 +257,6 @@ func (m *NetworkManager) setNetworkCIDR(networkID, newCIDR string) error {
 
 	if _, _, err := net.ParseCIDR(newCIDR); err != nil {
 		return fmt.Errorf("invalid CIDR: %w", err)
-	}
-
-	// Check CIDR overlap against other existing networks.
-	for _, n := range m.networks {
-		if n.ID == networkID {
-			continue // skip self
-		}
-		if relay.CIDROverlaps(n.CIDR, newCIDR) {
-			return &CIDRConflictError{
-				CIDR:            newCIDR,
-				ConflictingWith: fmt.Sprintf("existing network %s (CIDR %s)", n.ID, n.CIDR),
-			}
-		}
 	}
 
 	if network.CIDR != newCIDR {

@@ -36,14 +36,14 @@ type Config struct {
 	// WireGuardRelayEnabled controls business relay forwarding only. The Edge
 	// WireGuard observation runtime is initialized independently on Linux so
 	// disabled networks can still learn client UDP endpoints.
-	WireGuardRelayEnabled      bool
-	WireGuardInterfacePrefix   string
-	WireGuardListenPortBase    int
-	WireGuardKeyDir            string
-	WireGuardPublicEndpoint    string
-	WireGuardForwarderStrategy string // "kernel" | "ebpf"
-	WireGuardDefaultPeerRate   uint64 // bytes/sec, 0 = no limit
-	WireGuardDefaultPeerCeil   uint64 // bytes/sec, 0 = same as rate
+	WireGuardRelayEnabled    bool
+	WireGuardInterfacePrefix string
+	WireGuardListenPortBase  int
+	WireGuardKeyDir          string
+	WireGuardPublicEndpoint  string
+	WireGuardPcapDir         string // relay packet capture directory; empty disables capture
+	WireGuardDefaultPeerRate uint64 // bytes/sec, 0 = no limit
+	WireGuardDefaultPeerCeil uint64 // bytes/sec, 0 = same as rate
 
 	// Status Manager
 	EdgeID      string

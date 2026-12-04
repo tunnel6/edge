@@ -53,6 +53,33 @@ const (
 )
 
 // Status
+
+// IngressPrefixKind classifies one member-declared ingress prefix.
+type IngressPrefixKind uint8
+
+const (
+	IngressPrefixKindHost IngressPrefixKind = iota
+	IngressPrefixKindSubnet
+)
+
+// IngressPrefixMode is a client/document hint; the Edge never routes on it.
+type IngressPrefixMode uint8
+
+const (
+	IngressPrefixModeNAT IngressPrefixMode = iota
+	IngressPrefixModeRouted
+)
+
+// IngressPrefix is a member-declared reachable prefix. Every stored entry is
+// published to other members' WireGuard AllowedIPs; the Edge itself never
+// installs any route for them (invariants I1/I4).
+type IngressPrefix struct {
+	Prefix string `json:"prefix"`
+	Kind   uint8  `json:"kind"` // 0=host, 1=subnet
+	Mode   uint8  `json:"mode"` // 0=nat, 1=routed
+	Note   string `json:"note"`
+}
+
 type NetworkMember struct {
 	ID                    string
 	NetworkID             string
@@ -63,6 +90,8 @@ type NetworkMember struct {
 	Endpoint              string
 	LANEndpoint           string   // LAN WireGuard endpoint for same-NAT direct path (e.g. "192.168.1.100:51820") — first candidate, backward compat
 	LANEndpointCandidates []string // All candidate LAN endpoints (IP:PORT) for multi-NIC hosts
+	// IngressPrefixes are member-declared reachable prefixes, published as-is.
+	IngressPrefixes []IngressPrefix
 	// ObservedAt is the time Edge accepted the latest UDP endpoint observation,
 	// independent of membership/presence updates. It is not a liveness signal.
 	ObservedAt time.Time

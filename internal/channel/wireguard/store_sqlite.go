@@ -95,6 +95,7 @@ func initSchema(db *sql.DB) error {
 			observed_at INTEGER NOT NULL DEFAULT 0,
 			is_relay INTEGER NOT NULL DEFAULT 0,
 			lan_endpoint TEXT NOT NULL DEFAULT '',
+			ingress_prefixes TEXT NOT NULL DEFAULT '',
 			path_membership_revoked INTEGER NOT NULL DEFAULT 0,
 			deleted_at INTEGER
 		);`,
@@ -146,6 +147,11 @@ func initSchema(db *sql.DB) error {
 	if _, err := db.Exec(`ALTER TABLE wg_members ADD COLUMN lan_endpoint TEXT NOT NULL DEFAULT ''`); err != nil &&
 		!strings.Contains(err.Error(), "duplicate column name") {
 		return fmt.Errorf("migrate wg_members.lan_endpoint: %w", err)
+	}
+
+	if _, err := db.Exec(`ALTER TABLE wg_members ADD COLUMN ingress_prefixes TEXT NOT NULL DEFAULT ''`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("migrate wg_members.ingress_prefixes: %w", err)
 	}
 
 	return migratePathMembershipRevocation(db)
@@ -207,7 +213,7 @@ func (s *sqliteStorage) LoadSnapshot(ctx context.Context) (*Snapshot, error) {
 		return nil, err
 	}
 
-	rows, err = s.db.QueryContext(ctx, `SELECT member_id, network_id, client_id, hostname, assigned_ip, status, public_key, endpoint, joined_at, last_seen_at, created_at, updated_at, observed_at, is_relay, lan_endpoint, path_membership_revoked FROM wg_members WHERE deleted_at IS NULL`)
+	rows, err = s.db.QueryContext(ctx, `SELECT member_id, network_id, client_id, hostname, assigned_ip, status, public_key, endpoint, joined_at, last_seen_at, created_at, updated_at, observed_at, is_relay, lan_endpoint, COALESCE(ingress_prefixes, ''), path_membership_revoked FROM wg_members WHERE deleted_at IS NULL`)
 	if err != nil {
 		return nil, fmt.Errorf("load members: %w", err)
 	}
@@ -215,31 +221,32 @@ func (s *sqliteStorage) LoadSnapshot(ctx context.Context) (*Snapshot, error) {
 	for rows.Next() {
 		var (
 			memberID, networkID, clientID, hostname, ip, statusText string
-			publicKey, endpoint, lanEndpoint                        sql.NullString
+			publicKey, endpoint, lanEndpoint, ingressPrefixes       sql.NullString
 			joinedAt, lastSeenAt, createdAt, updatedAt              int64
 			observedAt                                              int64
 			isRelay                                                 bool
 			pathRevoked                                             bool
 		)
-		if err := rows.Scan(&memberID, &networkID, &clientID, &hostname, &ip, &statusText, &publicKey, &endpoint, &joinedAt, &lastSeenAt, &createdAt, &updatedAt, &observedAt, &isRelay, &lanEndpoint, &pathRevoked); err != nil {
+		if err := rows.Scan(&memberID, &networkID, &clientID, &hostname, &ip, &statusText, &publicKey, &endpoint, &joinedAt, &lastSeenAt, &createdAt, &updatedAt, &observedAt, &isRelay, &lanEndpoint, &ingressPrefixes, &pathRevoked); err != nil {
 			return nil, fmt.Errorf("scan member: %w", err)
 		}
 		snap.Members = append(snap.Members, &NetworkMember{
-			ID:          memberID,
-			NetworkID:   networkID,
-			ClientID:    clientID,
-			HostName:    hostname,
-			IP:          ip,
-			PublicKey:   publicKey.String,
-			Endpoint:    endpoint.String,
-			LANEndpoint: lanEndpoint.String,
-			ObservedAt:  observationTime(observedAt),
-			IsRelay:     isRelay,
-			pathRevoked: pathRevoked,
-			Status:      textToMemberStatus(statusText),
-			CreatedAt:   time.Unix(createdAt, 0),
-			UpdatedAt:   time.Unix(updatedAt, 0),
-			LastOnline:  time.Unix(lastSeenAt, 0),
+			ID:              memberID,
+			NetworkID:       networkID,
+			ClientID:        clientID,
+			HostName:        hostname,
+			IP:              ip,
+			PublicKey:       publicKey.String,
+			Endpoint:        endpoint.String,
+			LANEndpoint:     lanEndpoint.String,
+			IngressPrefixes: decodeIngressPrefixes(ingressPrefixes.String),
+			ObservedAt:      observationTime(observedAt),
+			IsRelay:         isRelay,
+			pathRevoked:     pathRevoked,
+			Status:          textToMemberStatus(statusText),
+			CreatedAt:       time.Unix(createdAt, 0),
+			UpdatedAt:       time.Unix(updatedAt, 0),
+			LastOnline:      time.Unix(lastSeenAt, 0),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -290,8 +297,8 @@ func (s *sqliteStorage) SaveMember(ctx context.Context, m *NetworkMember) error 
 		return nil
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO wg_members (member_id, network_id, client_id,  hostname, assigned_ip, status, public_key, endpoint, joined_at, last_seen_at, created_at, updated_at, observed_at, is_relay, lan_endpoint, path_membership_revoked)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO wg_members (member_id, network_id, client_id, hostname, assigned_ip, status, public_key, endpoint, joined_at, last_seen_at, created_at, updated_at, observed_at, is_relay, lan_endpoint, ingress_prefixes, path_membership_revoked)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(member_id) DO UPDATE SET
 			status=excluded.status,
 			public_key=excluded.public_key,
@@ -301,6 +308,7 @@ func (s *sqliteStorage) SaveMember(ctx context.Context, m *NetworkMember) error 
 			last_seen_at=excluded.last_seen_at,
 			updated_at=excluded.updated_at,
 			lan_endpoint=excluded.lan_endpoint,
+			ingress_prefixes=excluded.ingress_prefixes,
 			path_membership_revoked=excluded.path_membership_revoked`,
 		m.ID, m.NetworkID, m.ClientID, m.HostName, m.IP, memberStatusToText(m.Status),
 		m.PublicKey, m.Endpoint,
@@ -308,6 +316,7 @@ func (s *sqliteStorage) SaveMember(ctx context.Context, m *NetworkMember) error 
 		toMillis(m.ObservedAt),
 		m.IsRelay,
 		m.LANEndpoint,
+		encodeIngressPrefixes(m.IngressPrefixes),
 		m.pathRevoked,
 	)
 	return err
@@ -318,8 +327,8 @@ func (s *sqliteStorage) UpdateMember(ctx context.Context, m *NetworkMember) erro
 		return nil
 	}
 	result, err := s.db.ExecContext(ctx,
-		`UPDATE wg_members SET status = ?, public_key = ?, hostname = ?, endpoint = ?, assigned_ip = ?, last_seen_at = ?, updated_at = ?, observed_at = ?, is_relay = ?, lan_endpoint = ?, path_membership_revoked = ?, client_id = ? WHERE member_id = ?`,
-		memberStatusToText(m.Status), m.PublicKey, m.HostName, m.Endpoint, m.IP, m.LastOnline.Unix(), m.UpdatedAt.Unix(), toMillis(m.ObservedAt), m.IsRelay, m.LANEndpoint, m.pathRevoked, m.ClientID, m.ID,
+		`UPDATE wg_members SET status = ?, public_key = ?, hostname = ?, endpoint = ?, assigned_ip = ?, last_seen_at = ?, updated_at = ?, observed_at = ?, is_relay = ?, lan_endpoint = ?, ingress_prefixes = ?, path_membership_revoked = ?, client_id = ? WHERE member_id = ?`,
+		memberStatusToText(m.Status), m.PublicKey, m.HostName, m.Endpoint, m.IP, m.LastOnline.Unix(), m.UpdatedAt.Unix(), toMillis(m.ObservedAt), m.IsRelay, m.LANEndpoint, encodeIngressPrefixes(m.IngressPrefixes), m.pathRevoked, m.ClientID, m.ID,
 	)
 	if err != nil {
 		return err

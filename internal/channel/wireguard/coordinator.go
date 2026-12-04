@@ -470,12 +470,6 @@ func (c *MeshCoordinator) SetRelayManager(rm relay.RelayManager) {
 	c.NetworkManager.stopPathOwner()
 	c.RelayManager = rm
 
-	// Propagate the edge's local physical subnets to the NetworkManager so
-	// that CreateNetwork can reject CIDRs that would conflict with the host.
-	if rm != nil {
-		c.NetworkManager.SetForbiddenSubnets(rm.LocalSubnets())
-	}
-
 	if err := c.reconcileNetworks(); err != nil {
 		logger.Warnf("failed to reconcile WireGuard topology: %v", err)
 	}
@@ -1031,6 +1025,12 @@ func (c *MeshCoordinator) UpdateMember(memberID, newIP, newHostname string) erro
 
 func (c *MeshCoordinator) UpdateMemberEndpoint(memberID, endpoint string) error {
 	return c.MemberManager.UpdateMemberEndpoint(memberID, endpoint)
+}
+
+// UpdateMemberIngress 全量替换成员的 ingress 声明并触发快照下发。
+// 两个写入口（owner 直写、captain 下发）语义一致：声明即生效。
+func (c *MeshCoordinator) UpdateMemberIngress(memberID string, entries []IngressPrefix) error {
+	return c.MemberManager.UpdateMemberIngress(memberID, entries)
 }
 
 func (c *MeshCoordinator) ApplyObservedEndpoint(networkID, publicKey, endpoint string) (bool, error) {

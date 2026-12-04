@@ -25,6 +25,7 @@ type WGNetworkMemberInfoT struct {
 	ObservedEndpoint string `json:"observed_endpoint"`
 	ObservedAt uint64 `json:"observed_at"`
 	MembershipGeneration string `json:"membership_generation"`
+	IngressPrefixes []*IngressPrefixV1T `json:"ingress_prefixes"`
 }
 
 func (t *WGNetworkMemberInfoT) Pack(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
@@ -71,6 +72,19 @@ func (t *WGNetworkMemberInfoT) Pack(builder *flatbuffers.Builder) flatbuffers.UO
 	if t.MembershipGeneration != "" {
 		membershipGenerationOffset = builder.CreateString(t.MembershipGeneration)
 	}
+	ingressPrefixesOffset := flatbuffers.UOffsetT(0)
+	if t.IngressPrefixes != nil {
+		ingressPrefixesLength := len(t.IngressPrefixes)
+		ingressPrefixesOffsets := make([]flatbuffers.UOffsetT, ingressPrefixesLength)
+		for j := 0; j < ingressPrefixesLength; j++ {
+			ingressPrefixesOffsets[j] = t.IngressPrefixes[j].Pack(builder)
+		}
+		WGNetworkMemberInfoStartIngressPrefixesVector(builder, ingressPrefixesLength)
+		for j := ingressPrefixesLength - 1; j >= 0; j-- {
+			builder.PrependUOffsetT(ingressPrefixesOffsets[j])
+		}
+		ingressPrefixesOffset = builder.EndVector(ingressPrefixesLength)
+	}
 	WGNetworkMemberInfoStart(builder)
 	WGNetworkMemberInfoAddMemberId(builder, memberIdOffset)
 	WGNetworkMemberInfoAddNetworkId(builder, networkIdOffset)
@@ -90,6 +104,7 @@ func (t *WGNetworkMemberInfoT) Pack(builder *flatbuffers.Builder) flatbuffers.UO
 	WGNetworkMemberInfoAddObservedEndpoint(builder, observedEndpointOffset)
 	WGNetworkMemberInfoAddObservedAt(builder, t.ObservedAt)
 	WGNetworkMemberInfoAddMembershipGeneration(builder, membershipGenerationOffset)
+	WGNetworkMemberInfoAddIngressPrefixes(builder, ingressPrefixesOffset)
 	return WGNetworkMemberInfoEnd(builder)
 }
 
@@ -112,6 +127,13 @@ func (rcv *WGNetworkMemberInfo) UnPackTo(t *WGNetworkMemberInfoT) {
 	t.ObservedEndpoint = string(rcv.ObservedEndpoint())
 	t.ObservedAt = rcv.ObservedAt()
 	t.MembershipGeneration = string(rcv.MembershipGeneration())
+	ingressPrefixesLength := rcv.IngressPrefixesLength()
+	t.IngressPrefixes = make([]*IngressPrefixV1T, ingressPrefixesLength)
+	for j := 0; j < ingressPrefixesLength; j++ {
+		x := IngressPrefixV1{}
+		rcv.IngressPrefixes(&x, j)
+		t.IngressPrefixes[j] = x.UnPack()
+	}
 }
 
 func (rcv *WGNetworkMemberInfo) UnPack() *WGNetworkMemberInfoT {
@@ -334,8 +356,28 @@ func (rcv *WGNetworkMemberInfo) MembershipGeneration() []byte {
 	return nil
 }
 
+func (rcv *WGNetworkMemberInfo) IngressPrefixes(obj *IngressPrefixV1, j int) bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(40))
+	if o != 0 {
+		x := rcv._tab.Vector(o)
+		x += flatbuffers.UOffsetT(j) * 4
+		x = rcv._tab.Indirect(x)
+		obj.Init(rcv._tab.Bytes, x)
+		return true
+	}
+	return false
+}
+
+func (rcv *WGNetworkMemberInfo) IngressPrefixesLength() int {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(40))
+	if o != 0 {
+		return rcv._tab.VectorLen(o)
+	}
+	return 0
+}
+
 func WGNetworkMemberInfoStart(builder *flatbuffers.Builder) {
-	builder.StartObject(18)
+	builder.StartObject(19)
 }
 func WGNetworkMemberInfoAddMemberId(builder *flatbuffers.Builder, memberId flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(memberId), 0)
@@ -390,6 +432,12 @@ func WGNetworkMemberInfoAddObservedAt(builder *flatbuffers.Builder, observedAt u
 }
 func WGNetworkMemberInfoAddMembershipGeneration(builder *flatbuffers.Builder, membershipGeneration flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(17, flatbuffers.UOffsetT(membershipGeneration), 0)
+}
+func WGNetworkMemberInfoAddIngressPrefixes(builder *flatbuffers.Builder, ingressPrefixes flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(18, flatbuffers.UOffsetT(ingressPrefixes), 0)
+}
+func WGNetworkMemberInfoStartIngressPrefixesVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+	return builder.StartVector(4, numElems, 4)
 }
 func WGNetworkMemberInfoEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()

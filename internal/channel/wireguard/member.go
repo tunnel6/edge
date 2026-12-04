@@ -931,6 +931,61 @@ func (m *MemberManager) updateMemberHostname(memberID, newHostname string) error
 	return nil
 }
 
+// UpdateMemberIngress replaces a member's ingress prefix set. A declaration
+// takes effect immediately: the Edge validates and stores it, then publishes
+// it in every member snapshot.
+func (m *MemberManager) UpdateMemberIngress(memberID string, entries []IngressPrefix) error {
+	return pathSourceChange(m.networkManager, func() error {
+		return m.updateMemberIngress(memberID, entries)
+	})
+}
+
+func (m *MemberManager) updateMemberIngress(memberID string, entries []IngressPrefix) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	member, ok := m.members[memberID]
+	if !ok {
+		return fmt.Errorf("member not found: %s", memberID)
+	}
+	if member.IsRelay {
+		return fmt.Errorf("relay members cannot declare ingress prefixes")
+	}
+	network, err := m.networkManager.GetNetwork(member.NetworkID)
+	if err != nil {
+		return fmt.Errorf("load network for ingress validation: %w", err)
+	}
+
+	replacement := make([]IngressPrefix, len(entries))
+	copy(replacement, entries)
+	normalized, err := NormalizeIngressPrefixes(replacement)
+	if err != nil {
+		return err
+	}
+
+	peers := make([]*NetworkMember, 0, len(m.networkMembers[member.NetworkID]))
+	for _, id := range m.networkMembers[member.NetworkID] {
+		if peer, ok := m.members[id]; ok {
+			peers = append(peers, peer)
+		}
+	}
+	validated, err := ValidateIngressPrefixSet(network.CIDR, peers, memberID, normalized)
+	if err != nil {
+		return err
+	}
+
+	updated := *member
+	updated.IngressPrefixes = validated
+	updated.UpdatedAt = time.Now()
+	if m.storage != nil {
+		if err := m.storage.UpdateMember(context.Background(), &updated); err != nil {
+			return fmt.Errorf("persist member ingress update: %w", err)
+		}
+	}
+	*member = updated
+	return nil
+}
+
 // RemapNetworkCIDR 把网络迁移到 newCIDR，并把全部活跃成员的 IP 重新映射进新网段。
 // 映射规则：尽量保留旧 IP 的主机位（10.0.0.5/24 -> 192.168.1.5/24）；若主机位在新网段
 // 内冲突 / 落在网络地址或广播地址上，则回退到新网段里下一个可用地址。整个过程在一次锁内

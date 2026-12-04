@@ -12,6 +12,9 @@ type WGJoinNetworkRequestT struct {
 	PublicKey string `json:"public_key"`
 	Hostname string `json:"hostname"`
 	InviteToken string `json:"invite_token"`
+	AppVersion string `json:"app_version"`
+	OsType string `json:"os_type"`
+	AppType ClientAppType `json:"app_type"`
 }
 
 func (t *WGJoinNetworkRequestT) Pack(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
@@ -38,12 +41,23 @@ func (t *WGJoinNetworkRequestT) Pack(builder *flatbuffers.Builder) flatbuffers.U
 	if t.InviteToken != "" {
 		inviteTokenOffset = builder.CreateString(t.InviteToken)
 	}
+	appVersionOffset := flatbuffers.UOffsetT(0)
+	if t.AppVersion != "" {
+		appVersionOffset = builder.CreateString(t.AppVersion)
+	}
+	osTypeOffset := flatbuffers.UOffsetT(0)
+	if t.OsType != "" {
+		osTypeOffset = builder.CreateString(t.OsType)
+	}
 	WGJoinNetworkRequestStart(builder)
 	WGJoinNetworkRequestAddNetworkId(builder, networkIdOffset)
 	WGJoinNetworkRequestAddClientId(builder, clientIdOffset)
 	WGJoinNetworkRequestAddPublicKey(builder, publicKeyOffset)
 	WGJoinNetworkRequestAddHostname(builder, hostnameOffset)
 	WGJoinNetworkRequestAddInviteToken(builder, inviteTokenOffset)
+	WGJoinNetworkRequestAddAppVersion(builder, appVersionOffset)
+	WGJoinNetworkRequestAddOsType(builder, osTypeOffset)
+	WGJoinNetworkRequestAddAppType(builder, t.AppType)
 	return WGJoinNetworkRequestEnd(builder)
 }
 
@@ -53,6 +67,9 @@ func (rcv *WGJoinNetworkRequest) UnPackTo(t *WGJoinNetworkRequestT) {
 	t.PublicKey = string(rcv.PublicKey())
 	t.Hostname = string(rcv.Hostname())
 	t.InviteToken = string(rcv.InviteToken())
+	t.AppVersion = string(rcv.AppVersion())
+	t.OsType = string(rcv.OsType())
+	t.AppType = rcv.AppType()
 }
 
 func (rcv *WGJoinNetworkRequest) UnPack() *WGJoinNetworkRequestT {
@@ -139,8 +156,36 @@ func (rcv *WGJoinNetworkRequest) InviteToken() []byte {
 	return nil
 }
 
+func (rcv *WGJoinNetworkRequest) AppVersion() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(14))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *WGJoinNetworkRequest) OsType() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(16))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
+func (rcv *WGJoinNetworkRequest) AppType() ClientAppType {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(18))
+	if o != 0 {
+		return ClientAppType(rcv._tab.GetByte(o + rcv._tab.Pos))
+	}
+	return 0
+}
+
+func (rcv *WGJoinNetworkRequest) MutateAppType(n ClientAppType) bool {
+	return rcv._tab.MutateByteSlot(18, byte(n))
+}
+
 func WGJoinNetworkRequestStart(builder *flatbuffers.Builder) {
-	builder.StartObject(5)
+	builder.StartObject(8)
 }
 func WGJoinNetworkRequestAddNetworkId(builder *flatbuffers.Builder, networkId flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(networkId), 0)
@@ -156,6 +201,15 @@ func WGJoinNetworkRequestAddHostname(builder *flatbuffers.Builder, hostname flat
 }
 func WGJoinNetworkRequestAddInviteToken(builder *flatbuffers.Builder, inviteToken flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(4, flatbuffers.UOffsetT(inviteToken), 0)
+}
+func WGJoinNetworkRequestAddAppVersion(builder *flatbuffers.Builder, appVersion flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(5, flatbuffers.UOffsetT(appVersion), 0)
+}
+func WGJoinNetworkRequestAddOsType(builder *flatbuffers.Builder, osType flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(6, flatbuffers.UOffsetT(osType), 0)
+}
+func WGJoinNetworkRequestAddAppType(builder *flatbuffers.Builder, appType ClientAppType) {
+	builder.PrependByteSlot(7, byte(appType), 0)
 }
 func WGJoinNetworkRequestEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()

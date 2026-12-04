@@ -158,18 +158,18 @@ type UDPProxyConfig struct {
 
 // Config
 type WireGuardProxyConfig struct {
-	PathCoordination  *WireGuardPathConfig `yaml:"path_coordination,omitempty"`
-	Enabled           bool                 `yaml:"enabled"`
-	Interface         string               `yaml:"interface"`
-	Subnet            string               `yaml:"subnet"`
-	InterfacePrefix   string               `yaml:"interface_prefix"`
-	ListenPortBase    int                  `yaml:"listen_port_base"`
-	KeyDir            string               `yaml:"key_dir"`
-	PublicEndpoint    string               `yaml:"public_endpoint"`
-	RelayEnabled      bool                 `yaml:"relay_enabled"`
-	ForwarderStrategy string               `yaml:"forwarder_strategy"` // kernel | ebpf
-	DefaultPeerRate   uint64               `yaml:"default_peer_rate"`  // bytes/sec, 0 = no limit
-	DefaultPeerCeil   uint64               `yaml:"default_peer_ceil"`  // bytes/sec, 0 = same as rate
+	PathCoordination *WireGuardPathConfig `yaml:"path_coordination,omitempty"`
+	Enabled          bool                 `yaml:"enabled"`
+	Interface        string               `yaml:"interface"`
+	Subnet           string               `yaml:"subnet"`
+	InterfacePrefix  string               `yaml:"interface_prefix"`
+	ListenPortBase   int                  `yaml:"listen_port_base"`
+	KeyDir           string               `yaml:"key_dir"`
+	PublicEndpoint   string               `yaml:"public_endpoint"`
+	PcapDir          string               `yaml:"pcap_dir"` // relay packet capture directory; empty disables capture
+	RelayEnabled     bool                 `yaml:"relay_enabled"`
+	DefaultPeerRate  uint64               `yaml:"default_peer_rate"` // bytes/sec, 0 = no limit
+	DefaultPeerCeil  uint64               `yaml:"default_peer_ceil"` // bytes/sec, 0 = same as rate
 }
 
 type ICEConfig struct {

@@ -71,20 +71,6 @@ func validEndpoint(endpoint string) bool {
 		!a.Addr().IsUnspecified() && !a.Addr().IsMulticast() && !a.Addr().Is4In6()
 }
 
-func ownsHost(cidrs []string, host string) bool {
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
-	for _, cidr := range cidrs {
-		p, err := netip.ParsePrefix(cidr)
-		if err == nil && p.Addr() == ip && p.Bits() == ip.BitLen() {
-			return true
-		}
-	}
-	return false
-}
-
 func ValidateRequest(request *fb.WGPathRequestT) error {
 	if request == nil || !validID(request.NetworkId) || !validID(request.PeerMemberId) ||
 		!validID(request.RequestId) || !validID(request.ObservedAuthorityEpoch) ||

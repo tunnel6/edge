@@ -54,9 +54,9 @@ proxy:
     key_dir: ""
     public_endpoint: ""
     relay_enabled: true
-    forwarder_strategy: "kernel"   # kernel (recommended) | ebpf
-    # path_coordination enables the WG_PATH_* coordination protocol (disabled by default).
-    # Both peers must advertise the wg.path-coordination.v1 capability.
+    pcap_dir: ""                   # 每网络抓包目录；空 = 不抓（单文件 64 MiB，轮转到 .1）
+    # path_coordination 启用 WG_PATH_* 协调协议（默认不启用）
+    # 需要双端当前会话发布 wg.path-coordination.v1 capability
     # path_coordination:
     #   transaction_timeout: 30s          # Overall deadline for the negotiation gate; COMMIT is preserved after timeout
     #   phases:

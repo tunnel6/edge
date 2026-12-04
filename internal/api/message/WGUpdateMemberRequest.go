@@ -11,6 +11,8 @@ type WGUpdateMemberRequestT struct {
 	MemberId string `json:"member_id"`
 	NewIp string `json:"new_ip"`
 	NewHostname string `json:"new_hostname"`
+	IngressPrefixes []*IngressPrefixV1T `json:"ingress_prefixes"`
+	ReplaceIngress bool `json:"replace_ingress"`
 }
 
 func (t *WGUpdateMemberRequestT) Pack(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
@@ -33,11 +35,26 @@ func (t *WGUpdateMemberRequestT) Pack(builder *flatbuffers.Builder) flatbuffers.
 	if t.NewHostname != "" {
 		newHostnameOffset = builder.CreateString(t.NewHostname)
 	}
+	ingressPrefixesOffset := flatbuffers.UOffsetT(0)
+	if t.IngressPrefixes != nil {
+		ingressPrefixesLength := len(t.IngressPrefixes)
+		ingressPrefixesOffsets := make([]flatbuffers.UOffsetT, ingressPrefixesLength)
+		for j := 0; j < ingressPrefixesLength; j++ {
+			ingressPrefixesOffsets[j] = t.IngressPrefixes[j].Pack(builder)
+		}
+		WGUpdateMemberRequestStartIngressPrefixesVector(builder, ingressPrefixesLength)
+		for j := ingressPrefixesLength - 1; j >= 0; j-- {
+			builder.PrependUOffsetT(ingressPrefixesOffsets[j])
+		}
+		ingressPrefixesOffset = builder.EndVector(ingressPrefixesLength)
+	}
 	WGUpdateMemberRequestStart(builder)
 	WGUpdateMemberRequestAddNetworkId(builder, networkIdOffset)
 	WGUpdateMemberRequestAddMemberId(builder, memberIdOffset)
 	WGUpdateMemberRequestAddNewIp(builder, newIpOffset)
 	WGUpdateMemberRequestAddNewHostname(builder, newHostnameOffset)
+	WGUpdateMemberRequestAddIngressPrefixes(builder, ingressPrefixesOffset)
+	WGUpdateMemberRequestAddReplaceIngress(builder, t.ReplaceIngress)
 	return WGUpdateMemberRequestEnd(builder)
 }
 
@@ -46,6 +63,14 @@ func (rcv *WGUpdateMemberRequest) UnPackTo(t *WGUpdateMemberRequestT) {
 	t.MemberId = string(rcv.MemberId())
 	t.NewIp = string(rcv.NewIp())
 	t.NewHostname = string(rcv.NewHostname())
+	ingressPrefixesLength := rcv.IngressPrefixesLength()
+	t.IngressPrefixes = make([]*IngressPrefixV1T, ingressPrefixesLength)
+	for j := 0; j < ingressPrefixesLength; j++ {
+		x := IngressPrefixV1{}
+		rcv.IngressPrefixes(&x, j)
+		t.IngressPrefixes[j] = x.UnPack()
+	}
+	t.ReplaceIngress = rcv.ReplaceIngress()
 }
 
 func (rcv *WGUpdateMemberRequest) UnPack() *WGUpdateMemberRequestT {
@@ -124,8 +149,40 @@ func (rcv *WGUpdateMemberRequest) NewHostname() []byte {
 	return nil
 }
 
+func (rcv *WGUpdateMemberRequest) IngressPrefixes(obj *IngressPrefixV1, j int) bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(12))
+	if o != 0 {
+		x := rcv._tab.Vector(o)
+		x += flatbuffers.UOffsetT(j) * 4
+		x = rcv._tab.Indirect(x)
+		obj.Init(rcv._tab.Bytes, x)
+		return true
+	}
+	return false
+}
+
+func (rcv *WGUpdateMemberRequest) IngressPrefixesLength() int {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(12))
+	if o != 0 {
+		return rcv._tab.VectorLen(o)
+	}
+	return 0
+}
+
+func (rcv *WGUpdateMemberRequest) ReplaceIngress() bool {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(14))
+	if o != 0 {
+		return rcv._tab.GetBool(o + rcv._tab.Pos)
+	}
+	return false
+}
+
+func (rcv *WGUpdateMemberRequest) MutateReplaceIngress(n bool) bool {
+	return rcv._tab.MutateBoolSlot(14, n)
+}
+
 func WGUpdateMemberRequestStart(builder *flatbuffers.Builder) {
-	builder.StartObject(4)
+	builder.StartObject(6)
 }
 func WGUpdateMemberRequestAddNetworkId(builder *flatbuffers.Builder, networkId flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(networkId), 0)
@@ -138,6 +195,15 @@ func WGUpdateMemberRequestAddNewIp(builder *flatbuffers.Builder, newIp flatbuffe
 }
 func WGUpdateMemberRequestAddNewHostname(builder *flatbuffers.Builder, newHostname flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(3, flatbuffers.UOffsetT(newHostname), 0)
+}
+func WGUpdateMemberRequestAddIngressPrefixes(builder *flatbuffers.Builder, ingressPrefixes flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(4, flatbuffers.UOffsetT(ingressPrefixes), 0)
+}
+func WGUpdateMemberRequestStartIngressPrefixesVector(builder *flatbuffers.Builder, numElems int) flatbuffers.UOffsetT {
+	return builder.StartVector(4, numElems, 4)
+}
+func WGUpdateMemberRequestAddReplaceIngress(builder *flatbuffers.Builder, replaceIngress bool) {
+	builder.PrependBoolSlot(5, replaceIngress, false)
 }
 func WGUpdateMemberRequestEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()

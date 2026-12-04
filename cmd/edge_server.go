@@ -257,9 +257,9 @@ func (e *EdgeServer) registerIPCHandlers() {
 			Data: map[string]interface{}{
 				"interface_name":     info.InterfaceName,
 				"forwarder_strategy": info.ForwarderStrategy,
-				"route_table_id":     info.RouteTableID,
 				"forwarded":          info.ForwarderStats.Forwarded,
 				"dropped":            info.ForwarderStats.Dropped,
+				"dropped_by_reason":  info.ForwarderStats.DroppedByReason,
 				"errors":             info.ForwarderStats.Errors,
 				"peer_stats":         info.PeerStats,
 				"rate_limits":        info.RateLimits,

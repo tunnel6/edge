@@ -19,6 +19,7 @@ type AuthResponseT struct {
 	RejectedFeatures []string `json:"rejected_features"`
 	CompatibilityLevel CompatibilityLevel `json:"compatibility_level"`
 	ReasonCode CompatibilityReasonCode `json:"reason_code"`
+	MinimumClientVersion string `json:"minimum_client_version"`
 }
 
 func (t *AuthResponseT) Pack(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
@@ -63,6 +64,10 @@ func (t *AuthResponseT) Pack(builder *flatbuffers.Builder) flatbuffers.UOffsetT 
 		}
 		rejectedFeaturesOffset = builder.EndVector(rejectedFeaturesLength)
 	}
+	minimumClientVersionOffset := flatbuffers.UOffsetT(0)
+	if t.MinimumClientVersion != "" {
+		minimumClientVersionOffset = builder.CreateString(t.MinimumClientVersion)
+	}
 	AuthResponseStart(builder)
 	AuthResponseAddSuccess(builder, t.Success)
 	AuthResponseAddSessionId(builder, sessionIdOffset)
@@ -76,6 +81,7 @@ func (t *AuthResponseT) Pack(builder *flatbuffers.Builder) flatbuffers.UOffsetT 
 	AuthResponseAddRejectedFeatures(builder, rejectedFeaturesOffset)
 	AuthResponseAddCompatibilityLevel(builder, t.CompatibilityLevel)
 	AuthResponseAddReasonCode(builder, t.ReasonCode)
+	AuthResponseAddMinimumClientVersion(builder, minimumClientVersionOffset)
 	return AuthResponseEnd(builder)
 }
 
@@ -100,6 +106,7 @@ func (rcv *AuthResponse) UnPackTo(t *AuthResponseT) {
 	}
 	t.CompatibilityLevel = rcv.CompatibilityLevel()
 	t.ReasonCode = rcv.ReasonCode()
+	t.MinimumClientVersion = string(rcv.MinimumClientVersion())
 }
 
 func (rcv *AuthResponse) UnPack() *AuthResponseT {
@@ -288,8 +295,16 @@ func (rcv *AuthResponse) MutateReasonCode(n CompatibilityReasonCode) bool {
 	return rcv._tab.MutateUint16Slot(26, uint16(n))
 }
 
+func (rcv *AuthResponse) MinimumClientVersion() []byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(28))
+	if o != 0 {
+		return rcv._tab.ByteVector(o + rcv._tab.Pos)
+	}
+	return nil
+}
+
 func AuthResponseStart(builder *flatbuffers.Builder) {
-	builder.StartObject(12)
+	builder.StartObject(13)
 }
 func AuthResponseAddSuccess(builder *flatbuffers.Builder, success bool) {
 	builder.PrependBoolSlot(0, success, false)
@@ -332,6 +347,9 @@ func AuthResponseAddCompatibilityLevel(builder *flatbuffers.Builder, compatibili
 }
 func AuthResponseAddReasonCode(builder *flatbuffers.Builder, reasonCode CompatibilityReasonCode) {
 	builder.PrependUint16Slot(11, uint16(reasonCode), 0)
+}
+func AuthResponseAddMinimumClientVersion(builder *flatbuffers.Builder, minimumClientVersion flatbuffers.UOffsetT) {
+	builder.PrependUOffsetTSlot(12, flatbuffers.UOffsetT(minimumClientVersion), 0)
 }
 func AuthResponseEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()

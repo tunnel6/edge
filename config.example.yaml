@@ -56,7 +56,7 @@ proxy:
     key_dir: ""                         # Defaults to the WireGuard data directory when empty
     public_endpoint: ""                 # Public endpoint advertised to peers; auto-detected when empty
     relay_enabled: true                 # Enable traffic relay forwarding (observation is independent)
-    forwarder_strategy: "kernel"        # kernel (recommended) | ebpf (requires Linux and the ebpf build tag)
+    pcap_dir: ""                        # Per-network packet capture dir; empty disables (64 MiB per file, rotates to .1)
     default_peer_rate: 0                # Guaranteed bandwidth per peer in bytes/sec; 0 means unlimited
     default_peer_ceil: 0                # Burst ceiling per peer in bytes/sec; 0 means the same as rate
 

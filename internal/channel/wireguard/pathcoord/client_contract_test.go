@@ -94,7 +94,7 @@ func TestMembershipReplacementClearsSavedModeWithoutReusingAppliedBarrier(t *tes
 	}
 	// Returned read models cannot mutate either current or retained evidence.
 	pairs[0].Plan.MemberB.MembershipGeneration = "tampered"
-	pairs[0].ReportA.ActualAllowedIps[0] = "0.0.0.0/0"
+	pairs[0].ReportA.ActualEndpoint = "0.0.0.0:1"
 	if !reflect.DeepEqual(after, switchSnapshot(t, o)) {
 		t.Fatal("runtime projection leaked mutable coordinator state")
 	}

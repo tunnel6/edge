@@ -7,36 +7,30 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/vishvananda/netlink"
-	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	logger "icool.io/yat/edge/pkg/log"
 )
 
+// linuxRelayManager serves every network through the user-space session
+// switch: one UDP socket and one observation device per network. It creates no
+// kernel WireGuard interface, route table, sysctl or netfilter state.
 type linuxRelayManager struct {
 	cfg         *Config
 	mu          sync.RWMutex
 	lifecycleMu sync.Mutex
-	// interfaceMu serializes create/delete/stop across both kernel work and
-	// lifetime publication. Owner never takes this or the kernel-operation mu.
+	// interfaceMu serializes create/delete/stop across network work and
+	// lifetime publication. Owner never takes this mu.
 	interfaceMu  sync.Mutex
 	observations observationLifetimes
 	interfaces   map[string]*networkInterface // networkID -> interface state
-	client       *wgctrl.Client
 	stopCh       chan struct{}
 	running      bool
 	wg           sync.WaitGroup
-
-	// routeTables assigns a unique Linux routing table ID to each network,
-	// preventing route conflicts when multiple networks use overlapping CIDRs.
-	routeTables *routeTableAllocator
 
 	// rateLimitStore persists per-peer rate limits across restarts.
 	// Nil means rate limits are not persisted.
@@ -59,24 +53,19 @@ type networkInterface struct {
 	Generation      string
 	Name            string
 	NetworkID       string
-	PrivateKey      wgtypes.Key
 	PublicKey       wgtypes.Key
 	ListenPort      int
 	AssignedIP      string
 	CIDR            string
 	ObservationOnly bool
-	// routeTableID is the per-network Linux routing table ID used for policy
-	// routing. Zero means no table has been allocated (e.g. cleanup already done).
-	routeTableID uint32
 
 	mu sync.Mutex
 	// peerObserved maps publicKey → peer's current observed WG address.
-	// Updated by the observe loop from the main WG interface.
+	// Updated by the observe loop; read by DetectSameNATPeers.
 	peerObserved map[string]*net.UDPAddr
-	// peerInfos maps publicKey → assigned IP.
-	peerInfos map[string]string
-	// forwarder handles same-interface packet forwarding for relay mode.
-	forwarder Forwarder
+	// sw is the per-network session switch. It also owns the observation
+	// device that produces peerObserved.
+	sw *switchNetwork
 }
 
 func NewLinuxRelayManager(cfg *Config) (RelayManager, error) {
@@ -97,19 +86,12 @@ func NewLinuxRelayManager(cfg *Config) (RelayManager, error) {
 		}
 	}
 
-	// Let wgctrl/netlink probe the real kernel capability. The old /proc and /sys
-	// precheck was overly strict on some hosts and could reject otherwise working
-	// WireGuard runtimes before the actual client probe ran.
-	client, err := wgctrl.New()
-	if err != nil {
-		return nil, fmt.Errorf("create wgctrl client (is wireguard module loaded?): %w", err)
-	}
-
-	// Scan local physical subnets so that user-provided CIDRs can be validated
-	// against the edge's actual network topology.
+	// Scan local physical subnets so CIDR suggestions can avoid them. The
+	// switch is per-network and needs no host topology, but the deployment
+	// hints still do.
 	localSubnets, scanErr := ScanLocalSubnets()
 	if scanErr != nil {
-		logger.Warnf("failed to scan local subnets for CIDR validation: %v", scanErr)
+		logger.Warnf("failed to scan local subnets for CIDR suggestions: %v", scanErr)
 	} else if len(localSubnets) > 0 {
 		for _, s := range localSubnets {
 			logger.Infof("local subnet detected: %s", s.String())
@@ -120,9 +102,7 @@ func NewLinuxRelayManager(cfg *Config) (RelayManager, error) {
 	return &linuxRelayManager{
 		cfg:            cfg,
 		interfaces:     make(map[string]*networkInterface),
-		client:         client,
 		stopCh:         make(chan struct{}),
-		routeTables:    newRouteTableAllocator(),
 		rateLimitCache: make(map[string]PeerRateLimitInfo),
 	}, nil
 }
@@ -163,26 +143,12 @@ func (m *linuxRelayManager) SetObservationOnly(networkID string, observationOnly
 	if ni == nil {
 		return fmt.Errorf("no interface for network %s", networkID)
 	}
-	wasObservationOnly := ni.ObservationOnly
 	ni.ObservationOnly = observationOnly
+	ni.sw.SetObservationOnly(observationOnly)
 	if observationOnly {
 		ni.mu.Lock()
-		ni.peerInfos = make(map[string]string)
 		ni.peerObserved = make(map[string]*net.UDPAddr)
 		ni.mu.Unlock()
-	} else if wasObservationOnly && ni.forwarder == nil {
-		// Transitioning from observation-only to relay mode: the interface
-		// was created without a forwarder. Create and start one now to
-		// install nftables/iptables forwarding rules.
-		fwd, err := NewForwarder(m.cfg.ForwarderStrategy, ni.Name, ni.CIDR, ni.AssignedIP)
-		if err != nil {
-			logger.Warnf("forwarder init failed for %s (observation→relay): %v", ni.Name, err)
-		} else {
-			ni.forwarder = fwd
-			if err := ni.forwarder.Start(); err != nil {
-				logger.Warnf("forwarder start failed for %s (observation→relay): %v", ni.Name, err)
-			}
-		}
 	}
 	return nil
 }
@@ -197,8 +163,8 @@ func (m *linuxRelayManager) CreateNetworkInterface(req CreateInterfaceRequest) (
 	m.mu.RLock()
 	generation := m.interfaces[req.NetworkID].Generation
 	m.mu.RUnlock()
-	// Publish only after setup releases the kernel-operation lock. No Owner
-	// callback can wait for kernel I/O through the observation lifetime map.
+	// Publish only after setup releases the network-operation lock. No Owner
+	// callback can wait for network I/O through the observation lifetime map.
 	if err := m.observations.publish(req.NetworkID, generation); err != nil {
 		return nil, err
 	}
@@ -213,177 +179,50 @@ func (m *linuxRelayManager) createNetworkInterface(req CreateInterfaceRequest) (
 		return nil, fmt.Errorf("interface already exists for network %s", req.NetworkID)
 	}
 
-	ifName := m.cfg.InterfaceName(req.NetworkID)
-	listenPort := m.allocateInterfaceListenPortLocked()
-	if listenPort == 0 {
-		return nil, fmt.Errorf("no available WireGuard interface listen port")
-	}
-
-	privKey, err := m.loadOrGenerateKey(req.NetworkID)
-	if err != nil {
-		return nil, fmt.Errorf("keypair: %w", err)
-	}
-	pubKey := privKey.PublicKey()
-
-	// Calculate relay IP (.1 in the subnet)
 	relayIP, err := firstUsableIP(req.CIDR)
 	if err != nil {
 		return nil, fmt.Errorf("calculate relay IP: %w", err)
 	}
-
-	// Create WG interface via netlink.
-	// Remove stale interface first (may exist from a previous forced stop).
-	la := netlink.NewLinkAttrs()
-	la.Name = ifName
-	wgLink := &netlink.Wireguard{LinkAttrs: la}
-	if existing, err := netlink.LinkByName(ifName); err == nil {
-		logger.Warnf("removing stale WireGuard interface %s from previous run", ifName)
-		if delErr := netlink.LinkDel(existing); delErr != nil {
-			return nil, fmt.Errorf("delete stale interface %s: %w", ifName, delErr)
-		}
-	}
-	if err := netlink.LinkAdd(wgLink); err != nil {
-		return nil, fmt.Errorf("create interface %s: %w", ifName, err)
+	ifName := m.cfg.InterfaceName(req.NetworkID)
+	basePort := m.allocateInterfaceListenPortLocked()
+	if basePort == 0 {
+		return nil, fmt.Errorf("no available relay listen port")
 	}
 
-	// Configure WG device
-	port := listenPort
-	err = m.client.ConfigureDevice(ifName, wgtypes.Config{
-		PrivateKey: &privKey,
-		ListenPort: &port,
-	})
+	n, err := newSwitchNetwork(m.cfg, req.NetworkID, req.CIDR, relayIP, ifName, basePort)
 	if err != nil {
-		netlink.LinkDel(wgLink)
-		return nil, fmt.Errorf("configure device %s: %w", ifName, err)
+		return nil, err
 	}
-
-	// Assign IP address with /32 mask to prevent the kernel from auto-adding
-	// the full CIDR connected route (e.g. 10.24.0.0/24) to the main table.
-	// The CIDR route belongs only in the per-network table (table 1000).
-	// An explicit /24 route with a high metric is added below for edge-host
-	// peer reachability (ping debugging) without overriding more specific routes.
-	addr := &netlink.Addr{
-		IPNet: &net.IPNet{
-			IP:   net.ParseIP(relayIP),
-			Mask: net.CIDRMask(32, 32),
-		},
-	}
-	link, _ := netlink.LinkByName(ifName)
-	if err := netlink.AddrAdd(link, addr); err != nil {
-		netlink.LinkDel(wgLink)
-		return nil, fmt.Errorf("assign addr to %s: %w", ifName, err)
-	}
-
-	// Bring interface up
-	if err := netlink.LinkSetUp(link); err != nil {
-		netlink.LinkDel(wgLink)
-		return nil, fmt.Errorf("bring up %s: %w", ifName, err)
-	}
-
-	// Allocate a per-network routing table for policy routing.
-	// This prevents route conflicts when multiple networks use overlapping CIDRs:
-	// each network's CIDR route lives in its own table, selected by ip rule.
-	_, cidrNet, _ := net.ParseCIDR(req.CIDR)
-	tableID, err := m.routeTables.Allocate(req.NetworkID)
-	if err != nil {
-		netlink.LinkDel(wgLink)
-		return nil, fmt.Errorf("allocate route table for %s: %w", req.NetworkID, err)
-	}
-
-	// Add CIDR route to the per-network table (used by forwarded traffic).
-	cidrRoute := &netlink.Route{
-		LinkIndex: link.Attrs().Index,
-		Dst:       cidrNet,
-		Scope:     netlink.SCOPE_LINK,
-		Table:     int(tableID),
-	}
-	if err := netlink.RouteReplace(cidrRoute); err != nil {
-		netlink.LinkDel(wgLink)
-		return nil, fmt.Errorf("add cidr route to table %d for %s: %w", tableID, req.CIDR, err)
-	}
-
-	// Add ip rule: from <CIDR> lookup <tableID>.
-	// This directs forwarded packets (matching the CIDR source) to the
-	// per-network routing table.
-	// Delete any stale rule from a previous run first (RuleAdd uses NLM_F_EXCL
-	// and would fail with EEXIST if the rule already exists).
-	rule := netlink.NewRule()
-	rule.Src = cidrNet
-	rule.Table = int(tableID)
-	_ = netlink.RuleDel(rule) // best-effort cleanup; ignore "not found"
-	if err := netlink.RuleAdd(rule); err != nil {
-		netlink.LinkDel(wgLink)
-		return nil, fmt.Errorf("add ip rule for %s table %d: %w", req.CIDR, tableID, err)
-	}
-
-	// TODO: When the edge node itself is also a peer member (has an assigned IP
-	// in the same CIDR, e.g. 10.24.0.5 in addition to the relay IP 10.24.0.1),
-	// the relayManager needs to handle this dual-role scenario:
-	// - The edge's own peer traffic must use the relay WG interface for
-	//   reaching other peers, but the current setup only assigns the relay IP.
-	// - Policy rule `from <CIDR>` would match the edge's own peer IP as source,
-	//   potentially causing routing loops or incorrect table lookups if the
-	//   edge's peer IP is not properly accounted for.
-	// - Consider adding the edge's peer IP as an additional address on the
-	//   relay WG interface, or ensuring the edge's peer traffic is routed
-	//   through the same relay path.
-
-	// Add the CIDR route to the main table with a high metric so the edge
-	// host itself can reach peer IPs (e.g. ping for debugging).  The high
-	// metric ensures this route is a low-priority fallback: any more
-	// specific route (e.g. policy routing via table 1000 for forwarded
-	// traffic) takes precedence.
-	cidrMainRoute := &netlink.Route{
-		LinkIndex: link.Attrs().Index,
-		Dst:       cidrNet,
-		Scope:     netlink.SCOPE_LINK,
-		Priority:  1000,
-	}
-	if err := netlink.RouteReplace(cidrMainRoute); err != nil {
-		logger.Warnf("failed to add CIDR main table route for %s: %v", req.CIDR, err)
-	}
+	n.SetObservationOnly(req.ObservationOnly)
 
 	ni := &networkInterface{
 		Generation:      uuid.NewString(),
 		Name:            ifName,
 		NetworkID:       req.NetworkID,
-		PrivateKey:      privKey,
-		PublicKey:       pubKey,
-		ListenPort:      listenPort,
+		PublicKey:       n.publicKey,
+		ListenPort:      n.listenPort,
 		AssignedIP:      relayIP,
 		CIDR:            req.CIDR,
 		ObservationOnly: req.ObservationOnly,
-		routeTableID:    tableID,
 		peerObserved:    make(map[string]*net.UDPAddr),
-		peerInfos:       make(map[string]string),
+		sw:              n,
 	}
 	m.interfaces[req.NetworkID] = ni
 
-	// Start the forwarder for non-observation interfaces.
-	// This provides the configured forwarding path between WireGuard peers.
-	if !req.ObservationOnly {
-		fwd, err := NewForwarder(m.cfg.ForwarderStrategy, ifName, req.CIDR, relayIP)
-		if err != nil {
-			logger.Warnf("forwarder init failed for %s: %v", ifName, err)
-		} else {
-			ni.forwarder = fwd
-			if err := ni.forwarder.Start(); err != nil {
-				logger.Warnf("forwarder start failed for %s: %v", ifName, err)
-			}
-		}
-	}
-
 	endpoint := m.cfg.PublicEndpoint
 	if endpoint != "" {
-		endpoint = endpointWithPort(endpoint, listenPort)
+		endpoint = endpointWithPort(endpoint, n.listenPort)
 	}
+
+	logger.Infof("relay switch network ready: network=%s port=%d relay_ip=%s observation_only=%t",
+		req.NetworkID, n.listenPort, relayIP, req.ObservationOnly)
 
 	return &RelayNodeInfo{
 		MemberID:      relayMemberID(req.NetworkID),
-		PublicKey:     pubKey.String(),
+		PublicKey:     n.publicKey.String(),
 		Endpoint:      endpoint,
 		AssignedIP:    relayIP,
-		ListenPort:    listenPort,
+		ListenPort:    n.listenPort,
 		PeerEndpoints: nil,
 	}, nil
 }
@@ -416,8 +255,8 @@ func (m *linuxRelayManager) allocateInterfaceListenPortLocked() int {
 func (m *linuxRelayManager) DeleteNetworkInterface(networkID string) error {
 	m.interfaceMu.Lock()
 	defer m.interfaceMu.Unlock()
-	// Withdraw before any cleanup I/O, including cleanup of stale interfaces.
-	// A blocked cleanup must never keep old raw observations authoritative.
+	// Withdraw before any cleanup I/O. A blocked cleanup must never keep old
+	// raw observations authoritative.
 	if err := m.observations.retire(networkID); err != nil {
 		return err
 	}
@@ -430,101 +269,24 @@ func (m *linuxRelayManager) deleteNetworkInterface(networkID string) error {
 
 	ni, ok := m.interfaces[networkID]
 	if !ok {
-		// Network not tracked in memory (e.g. after restart with stale
-		// kernel state).  Still attempt to clean up the kernel interface
-		// by computing its name from the network ID.
-		ifName := m.cfg.InterfaceName(networkID)
-		if link, err := netlink.LinkByName(ifName); err == nil {
-			logger.Infof("cleaning up stale WireGuard interface %s for deleted network %s", ifName, networkID)
-			if delErr := netlink.LinkDel(link); delErr != nil {
-				logger.Warnf("failed to delete stale interface %s: %v", ifName, delErr)
-				return delErr
-			}
-		}
 		return nil
 	}
-
-	// Clean up policy routing: remove ip rule and release route table.
-	m.cleanupPolicyRouting(ni)
-
-	link, err := netlink.LinkByName(ni.Name)
-	if err == nil {
-		if delErr := netlink.LinkDel(link); delErr != nil {
-			logger.Warnf("failed to delete interface %s for network %s: %v", ni.Name, networkID, delErr)
-		}
-	} else {
-		logger.Warnf("interface %s for network %s not found in kernel (already removed?): %v", ni.Name, networkID, err)
-	}
-	if ni.forwarder != nil {
-		_ = ni.forwarder.Stop()
+	if err := ni.sw.Stop(); err != nil {
+		logger.Warnf("failed to stop relay switch for network %s: %v", networkID, err)
 	}
 	// Clean up persisted rate limits for this network.
-	if m.rateLimitStore != nil {
-		if err := m.rateLimitStore.DeleteNetworkPeerRateLimits(context.Background(), networkID); err != nil {
-			logger.Warnf("failed to clean up rate limits for network %s: %v", networkID, err)
-		}
-	}
+	m.deletePersistedRateLimits(networkID)
 	delete(m.interfaces, networkID)
 	return nil
 }
 
-// cleanupPolicyRouting removes the ip rule and releases the route table
-// assigned to a network interface. Safe to call multiple times.
-// The caller must hold m.mu.
-func (m *linuxRelayManager) cleanupPolicyRouting(ni *networkInterface) {
-	if ni.routeTableID == 0 {
+// deletePersistedRateLimits drops the stored limits of a network on deletion.
+func (m *linuxRelayManager) deletePersistedRateLimits(networkID string) {
+	if m.rateLimitStore == nil {
 		return
 	}
-	_, cidrNet, err := net.ParseCIDR(ni.CIDR)
-	if err == nil {
-		rule := netlink.NewRule()
-		rule.Src = cidrNet
-		rule.Table = int(ni.routeTableID)
-		if err := netlink.RuleDel(rule); err != nil {
-			logger.Warnf("failed to delete ip rule for %s table %d: %v", ni.CIDR, ni.routeTableID, err)
-		}
-	}
-	m.routeTables.Release(ni.NetworkID)
-	ni.routeTableID = 0
-}
-
-// reconcileStaleInterfaces removes kernel WireGuard interfaces that are not
-// tracked in m.interfaces.  Called during Start() to clean up leftovers from
-// previous runs where DeleteNetworkInterface failed or was not reached (e.g.
-// crash, network deletion error).  At startup m.interfaces is empty so every
-// matching interface is stale.
-func (m *linuxRelayManager) reconcileStaleInterfaces() {
-	prefix := m.cfg.InterfacePrefix
-	if prefix == "" {
-		prefix = DefaultConfig().InterfacePrefix
-	}
-	prefixWithDash := prefix + "-"
-
-	links, err := netlink.LinkList()
-	if err != nil {
-		logger.Warnf("reconcileStaleInterfaces: failed to list links: %v", err)
-		return
-	}
-
-	m.mu.RLock()
-	activeNames := make(map[string]bool, len(m.interfaces))
-	for _, ni := range m.interfaces {
-		activeNames[ni.Name] = true
-	}
-	m.mu.RUnlock()
-
-	for _, link := range links {
-		name := link.Attrs().Name
-		if !strings.HasPrefix(name, prefixWithDash) {
-			continue
-		}
-		if activeNames[name] {
-			continue
-		}
-		logger.Infof("reconcileStaleInterfaces: deleting stale WireGuard interface %s", name)
-		if err := netlink.LinkDel(link); err != nil {
-			logger.Warnf("reconcileStaleInterfaces: failed to delete %s: %v", name, err)
-		}
+	if err := m.rateLimitStore.DeleteNetworkPeerRateLimits(context.Background(), networkID); err != nil {
+		logger.Warnf("failed to clean up rate limits for network %s: %v", networkID, err)
 	}
 }
 
@@ -538,71 +300,37 @@ func (m *linuxRelayManager) AddPeer(networkID string, peer PeerConfig) error {
 		return fmt.Errorf("no interface for network %s", networkID)
 	}
 
-	pubKey, err := wgtypes.ParseKey(peer.PublicKey)
-	if err != nil {
-		return fmt.Errorf("parse peer public key: %w", err)
-	}
-
-	_, allowedNet, err := net.ParseCIDR(peer.AssignedIP + "/32")
-	if err != nil {
-		return fmt.Errorf("parse peer allowed IP: %w", err)
-	}
-
-	peerCfg := wgtypes.PeerConfig{
-		PublicKey:         pubKey,
-		ReplaceAllowedIPs: true,
-		AllowedIPs:        []net.IPNet{*allowedNet},
-	}
-
-	// If a last-known endpoint is available, configure it so the WG kernel
-	// module can proactively initiate a handshake.  This is critical for
-	// recovery after Edge restart: without it, the Edge must wait for the
-	// peer's PersistentKeepalive to arrive, which may never happen if the
-	// peer's NAT mapping has expired during the downtime.
-	if peer.Endpoint != "" {
-		if addr, err := net.ResolveUDPAddr("udp", peer.Endpoint); err == nil {
-			peerCfg.Endpoint = addr
-		}
-	}
-
-	if err := m.client.ConfigureDevice(ni.Name, wgtypes.Config{
-		Peers: []wgtypes.PeerConfig{peerCfg},
-	}); err != nil {
+	if err := ni.sw.AddPeer(peer); err != nil {
 		return err
 	}
-	ni.mu.Lock()
-	ni.peerInfos[peer.PublicKey] = peer.AssignedIP
-	ni.mu.Unlock()
-
 	// Apply rate limit for the newly added peer.
-	// Strategy: start with the config default (if any), then override with
-	// a persisted specific limit if one exists in the cache. This ensures
-	// that peers with individually configured limits keep them across
-	// edge restarts, while peers without specific limits fall back to
-	// the edge-wide default.
-	if ni.forwarder != nil {
-		// 1. Apply default from config (if configured).
-		if defaultRate > 0 {
-			ceil := defaultCeil
-			if ceil == 0 {
-				ceil = defaultRate
-			}
-			if err := ni.forwarder.SetPeerRateLimit(peer.AssignedIP, defaultRate, ceil); err != nil {
-				logger.Warnf("failed to apply default rate limit for %s/%s: %v", networkID, peer.AssignedIP, err)
-			}
+	m.applyPeerRateLimits(networkID, ni, peer.AssignedIP, defaultRate, defaultCeil)
+	return nil
+}
+
+// applyPeerRateLimits seeds a peer's egress limit from the config default and
+// then overrides it with the persisted per-peer limit, if any. This ensures that
+// peers with individually configured limits keep them across edge restarts,
+// while peers without specific limits fall back to the edge-wide default.
+func (m *linuxRelayManager) applyPeerRateLimits(networkID string, ni *networkInterface, peerIP string, defaultRate, defaultCeil uint64) {
+	if defaultRate > 0 {
+		ceil := defaultCeil
+		if ceil == 0 {
+			ceil = defaultRate
 		}
-		// 2. Override with persisted specific limit (if any).
-		cacheKey := networkID + "/" + peer.AssignedIP
-		m.mu.RLock()
-		specific, hasSpecific := m.rateLimitCache[cacheKey]
-		m.mu.RUnlock()
-		if hasSpecific {
-			if err := ni.forwarder.SetPeerRateLimit(peer.AssignedIP, specific.Rate, specific.Ceil); err != nil {
-				logger.Warnf("failed to apply persisted rate limit for %s/%s: %v", networkID, peer.AssignedIP, err)
-			}
+		if err := ni.sw.SetPeerRateLimit(peerIP, defaultRate, ceil); err != nil {
+			logger.Warnf("failed to apply default rate limit for %s/%s: %v", networkID, peerIP, err)
 		}
 	}
-	return nil
+	cacheKey := networkID + "/" + peerIP
+	m.mu.RLock()
+	specific, hasSpecific := m.rateLimitCache[cacheKey]
+	m.mu.RUnlock()
+	if hasSpecific {
+		if err := ni.sw.SetPeerRateLimit(peerIP, specific.Rate, specific.Ceil); err != nil {
+			logger.Warnf("failed to apply persisted rate limit for %s/%s: %v", networkID, peerIP, err)
+		}
+	}
 }
 
 func (m *linuxRelayManager) RemovePeer(networkID string, publicKey string) error {
@@ -612,24 +340,10 @@ func (m *linuxRelayManager) RemovePeer(networkID string, publicKey string) error
 	if !ok {
 		return nil
 	}
-	pubKey, err := wgtypes.ParseKey(publicKey)
-	if err != nil {
-		return fmt.Errorf("parse public key: %w", err)
-	}
 	ni.mu.Lock()
-	delete(ni.peerInfos, publicKey)
 	delete(ni.peerObserved, publicKey)
 	ni.mu.Unlock()
-
-	// Clean up is handled by peerObserved/peerInfos deletion above.
-
-	remove := true
-	return m.client.ConfigureDevice(ni.Name, wgtypes.Config{
-		Peers: []wgtypes.PeerConfig{{
-			PublicKey: pubKey,
-			Remove:    remove,
-		}},
-	})
+	return ni.sw.RemovePeer(publicKey)
 }
 
 func (m *linuxRelayManager) GetObservedEndpoints(networkID string) ([]ObservedEndpoint, error) {
@@ -640,38 +354,19 @@ func (m *linuxRelayManager) GetObservedEndpoints(networkID string) ([]ObservedEn
 		return nil, fmt.Errorf("no interface for network %s", networkID)
 	}
 
-	startedAt := time.Now()
-	dev, err := m.client.Device(ni.Name)
+	endpoints, err := ni.sw.ObservedEndpoints(ni.Generation)
 	if err != nil {
-		return nil, fmt.Errorf("get device %s: %w", ni.Name, err)
+		return nil, err
 	}
-	sampledAt := time.Now()
-
-	var endpoints []ObservedEndpoint
-	for _, peer := range dev.Peers {
-		// Only log observations for peers that have actually handshaked;
-		// zero-value last_handshake peers produce no diagnostic signal.
-		if !peer.LastHandshakeTime.IsZero() {
-			logger.Debugf("WireGuard UDP observation: network=%s interface=%s public_key=%s observed_endpoint=%s observer_listen_port=%d last_handshake=%s source=wgctrl", networkID, ni.Name, peer.PublicKey.String(), peerEndpointString(peer.Endpoint), dev.ListenPort, peer.LastHandshakeTime.Format(time.RFC3339))
+	// Same-NAT detection reads peerObserved, so it has to reflect the
+	// observation device just like it reflected the kernel interface.
+	ni.mu.Lock()
+	for _, ep := range endpoints {
+		if ep.Endpoint != nil {
+			ni.peerObserved[ep.PublicKey] = cloneUDPAddr(ep.Endpoint)
 		}
-		m.mu.RLock()
-		if current := m.interfaces[networkID]; current == ni && peer.Endpoint != nil {
-			ni.mu.Lock()
-			// Always update peerObserved for all WG peers, including
-			// observation-only interfaces where peerInfos is not populated.
-			// This is required for same-NAT detection (DetectSameNATPeers).
-			ni.peerObserved[peer.PublicKey.String()] = cloneUDPAddr(peer.Endpoint)
-			ni.mu.Unlock()
-		}
-		m.mu.RUnlock()
-		endpoints = append(endpoints, ObservedEndpoint{
-			InterfaceGeneration: ni.Generation, StartedAt: startedAt, SampledAt: sampledAt,
-			PublicKey:         peer.PublicKey.String(),
-			Endpoint:          peer.Endpoint,
-			LastHandshakeTime: peer.LastHandshakeTime,
-			RxBytes:           peer.ReceiveBytes,
-		})
 	}
+	ni.mu.Unlock()
 	return endpoints, nil
 }
 
@@ -680,14 +375,6 @@ func peerEndpointString(addr *net.UDPAddr) string {
 		return "<none>"
 	}
 	return addr.String()
-}
-
-// shortKey returns the first 8 chars of a public key for log readability.
-func shortKey(publicKey string) string {
-	if len(publicKey) > 8 {
-		return publicKey[:8] + "…"
-	}
-	return publicKey
 }
 
 func (m *linuxRelayManager) GetRelayNodeInfo(networkID string) (*RelayNodeInfo, error) {
@@ -721,36 +408,10 @@ func (m *linuxRelayManager) Start() error {
 		return nil
 	}
 
-	// Non-blocking sysctl check — warn but don't fail.
-	if warnings := CheckRequiredSysctl(); len(warnings) > 0 {
-		for _, w := range warnings {
-			logger.Warnf("sysctl: %s", w.Message)
-		}
-	}
-
-	if m.client == nil {
-		client, err := wgctrl.New()
-		if err != nil {
-			return fmt.Errorf("create wgctrl client: %w", err)
-		}
-		m.client = client
-	}
-
-	// Clean up stale nftables rules from previous runs.
-	// At startup m.interfaces is empty, so all existing yat_relay rules are stale.
-	// This MUST run before reconcileStaleInterfaces to ensure a clean slate:
-	// reconcileStaleInterfaces deletes kernel WG interfaces but cannot clean up
-	// nftables rules (it doesn't know which rules belong to which interface).
-	// Without this cleanup, stale rules for deleted interfaces persist and
-	// new forwarders may fail to install correct rules.
-	if err := cleanupNFTTable(); err != nil {
-		logger.Warnf("startup: failed to cleanup stale nftables table: %v", err)
-	}
-
-	// Reconcile stale kernel interfaces from previous runs.
-	// At startup m.interfaces is empty, so any existing WG interface
-	// with the configured prefix is stale and should be removed.
-	m.reconcileStaleInterfaces()
+	// Remove kernel state that pre-1.5 relay strategies left behind (WireGuard
+	// interfaces, the yat_relay nftables table). The switch creates none of
+	// them, so anything found here is stale.
+	cleanupLegacyKernelState(m.cfg.InterfacePrefix)
 
 	m.stopCh = make(chan struct{})
 	m.running = true
@@ -778,7 +439,7 @@ func (m *linuxRelayManager) Stop() error {
 	}
 	m.wg.Wait()
 
-	// Phase 2: clean up interfaces, forwarders, and policy routing.
+	// Phase 2: stop every network switch (sockets, observation devices, pcap).
 	m.interfaceMu.Lock()
 	defer m.interfaceMu.Unlock()
 	if err := m.observations.retireAll(); err != nil {
@@ -786,43 +447,15 @@ func (m *linuxRelayManager) Stop() error {
 	}
 	m.mu.Lock()
 	for netID, ni := range m.interfaces {
-		if ni.forwarder != nil {
-			_ = ni.forwarder.Stop()
-		}
-		m.cleanupPolicyRouting(ni)
-		link, err := netlink.LinkByName(ni.Name)
-		if err == nil {
-			netlink.LinkDel(link)
-		}
+		_ = ni.sw.Stop()
 		delete(m.interfaces, netID)
 	}
 	m.mu.Unlock()
 
-	// Phase 3: remove the yat_relay nftables table (all forwarders stopped).
-	if err := cleanupNFTTable(); err != nil {
-		logger.Warnf("relay manager: failed to cleanup nftables table: %v", err)
-	}
-
-	if m.client != nil {
-		m.client.Close()
-		m.client = nil
-	}
+	// Phase 3: best-effort removal of the legacy nftables table in case the
+	// process started before an upgrade finished its startup sweep.
+	cleanupLegacyNFTTable()
 	return nil
-}
-
-func endpointWithPort(host string, port int) string {
-	host = strings.TrimSpace(host)
-	if host == "" || port <= 0 {
-		return ""
-	}
-	return net.JoinHostPort(host, fmt.Sprintf("%d", port))
-}
-
-func cloneUDPAddr(value *net.UDPAddr) *net.UDPAddr {
-	if value == nil {
-		return nil
-	}
-	return &net.UDPAddr{IP: append(net.IP(nil), value.IP...), Port: value.Port, Zone: value.Zone}
 }
 
 func (m *linuxRelayManager) observeLoop(stopCh chan struct{}) {
@@ -854,15 +487,14 @@ func (m *linuxRelayManager) observeLoop(stopCh chan struct{}) {
 			observationCallback := m.onObservation
 			m.mu.RUnlock()
 
-			// Log forwarder stats periodically.
+			// Log switch stats periodically.
 			m.mu.RLock()
 			for _, netID := range networks {
 				ni := m.interfaces[netID]
-				if ni != nil && ni.forwarder != nil {
-					s := ni.forwarder.Stats()
-					logger.Infof("forwarder stats: network=%s strategy=%s forwarded=%d dropped=%d errors=%d",
-						netID, ni.forwarder.Name(),
-						s.Forwarded, s.Dropped, s.Errors)
+				if ni != nil && ni.sw != nil {
+					s := ni.sw.Stats()
+					logger.Infof("switch stats: network=%s forwarded=%d dropped=%d errors=%d",
+						netID, s.Forwarded, s.Dropped, s.Errors)
 				}
 			}
 			m.mu.RUnlock()
@@ -921,45 +553,6 @@ func (m *linuxRelayManager) observeLoop(stopCh chan struct{}) {
 			}
 		}
 	}
-}
-
-// loadOrGenerateKey loads a private key from disk or generates a new one.
-func (m *linuxRelayManager) loadOrGenerateKey(networkID string) (wgtypes.Key, error) {
-	if m.cfg.KeyDir == "" {
-		return wgtypes.GeneratePrivateKey()
-	}
-
-	keyPath := filepath.Join(m.cfg.KeyDir, networkID+".key")
-
-	data, err := os.ReadFile(keyPath)
-	if err == nil && len(data) > 0 {
-		return wgtypes.ParseKey(string(data))
-	}
-
-	key, err := wgtypes.GeneratePrivateKey()
-	if err != nil {
-		return wgtypes.Key{}, err
-	}
-
-	if err := os.WriteFile(keyPath, []byte(key.String()), 0600); err != nil {
-		return wgtypes.Key{}, fmt.Errorf("persist key: %w", err)
-	}
-	return key, nil
-}
-
-// firstUsableIP returns the first usable host IP in the CIDR (network + 1).
-func firstUsableIP(cidr string) (string, error) {
-	ip, _, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return "", err
-	}
-	ip = ip.To4()
-	if ip == nil {
-		return "", fmt.Errorf("only IPv4 supported")
-	}
-	// Increment to get first host address
-	ip[3]++
-	return ip.String(), nil
 }
 
 func (m *linuxRelayManager) LocalSubnets() []net.IPNet {
@@ -1048,13 +641,12 @@ func (m *linuxRelayManager) GetNetworkRuntimeInfo(networkID string) (*NetworkRun
 
 	info := &NetworkRuntimeInfo{
 		InterfaceName: ni.Name,
-		RouteTableID:  ni.routeTableID,
 	}
-	if ni.forwarder != nil {
-		info.ForwarderStrategy = ni.forwarder.Name()
-		info.ForwarderStats = ni.forwarder.Stats()
-		info.PeerStats = ni.forwarder.PeerStats()
-		info.RateLimits = ni.forwarder.PeerRateLimits()
+	if ni.sw != nil {
+		info.ForwarderStrategy = ni.sw.Name()
+		info.ForwarderStats = ni.sw.Stats()
+		info.PeerStats = ni.sw.PeerStats()
+		info.RateLimits = ni.sw.PeerRateLimits()
 	}
 	return info, nil
 }
@@ -1066,10 +658,7 @@ func (m *linuxRelayManager) SetPeerRateLimit(networkID, peerIP string, rate, cei
 	if !ok {
 		return fmt.Errorf("network interface not found: %s", networkID)
 	}
-	if ni.forwarder == nil {
-		return fmt.Errorf("forwarder not initialized for network: %s", networkID)
-	}
-	if err := ni.forwarder.SetPeerRateLimit(peerIP, rate, ceil); err != nil {
+	if err := ni.sw.SetPeerRateLimit(peerIP, rate, ceil); err != nil {
 		return err
 	}
 	// Update cache.
@@ -1093,10 +682,7 @@ func (m *linuxRelayManager) RemovePeerRateLimit(networkID, peerIP string) error 
 	if !ok {
 		return fmt.Errorf("network interface not found: %s", networkID)
 	}
-	if ni.forwarder == nil {
-		return fmt.Errorf("forwarder not initialized for network: %s", networkID)
-	}
-	if err := ni.forwarder.RemovePeerRateLimit(peerIP); err != nil {
+	if err := ni.sw.RemovePeerRateLimit(peerIP); err != nil {
 		return err
 	}
 	// Update cache.
@@ -1118,10 +704,10 @@ func (m *linuxRelayManager) GetPeerRateLimit(networkID, peerIP string) (PeerRate
 	m.mu.RLock()
 	ni, ok := m.interfaces[networkID]
 	m.mu.RUnlock()
-	if !ok || ni.forwarder == nil {
+	if !ok {
 		return PeerRateLimitInfo{}, false
 	}
-	limits := ni.forwarder.PeerRateLimits()
+	limits := ni.sw.PeerRateLimits()
 	info, found := limits[peerIP]
 	return info, found
 }
@@ -1157,10 +743,10 @@ func (m *linuxRelayManager) RestorePeerRateLimits() error {
 	defer m.mu.RUnlock()
 	for _, r := range records {
 		ni, ok := m.interfaces[r.NetworkID]
-		if !ok || ni.forwarder == nil {
+		if !ok {
 			continue
 		}
-		if err := ni.forwarder.SetPeerRateLimit(r.PeerIP, r.Rate, r.Ceil); err != nil {
+		if err := ni.sw.SetPeerRateLimit(r.PeerIP, r.Rate, r.Ceil); err != nil {
 			logger.Warnf("failed to restore rate limit for %s/%s: %v", r.NetworkID, r.PeerIP, err)
 		}
 	}

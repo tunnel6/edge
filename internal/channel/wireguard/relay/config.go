@@ -43,12 +43,14 @@ type Config struct {
 	HeartbeatTimeout int
 
 	// ForbiddenSubnets holds local physical subnets scanned at startup.
-	// User-provided CIDRs that overlap with these subnets are rejected.
+	// They feed the "suggested CIDRs" hint shown when a user picks a CIDR; the
+	// switch itself does not reject overlaps with the host topology.
 	ForbiddenSubnets []net.IPNet
 
-	// ForwarderStrategy selects the same-interface forwarding strategy.
-	// Valid values: "kernel" (default), "ebpf".
-	ForwarderStrategy ForwarderStrategy
+	// PcapDir, when non-empty, enables per-network packet capture: each
+	// network writes <networkID>.pcap and rotates to <networkID>.1.pcap at
+	// 64 MiB.
+	PcapDir string
 
 	// DefaultPeerRate is the default guaranteed bandwidth (bytes/sec)
 	// applied to every peer on network creation. Zero means no limit.

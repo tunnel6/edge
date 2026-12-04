@@ -31,7 +31,7 @@ func TestResolveWireGuardRelaySettingsFallsBackToNodePublicAddress(t *testing.T)
 	cfg.Proxy.WireGuard.KeyDir = "/var/lib/edge/wireguard"
 	cfg.Proxy.WireGuard.PublicEndpoint = ""
 
-	relayEnabled, interfacePrefix, listenPortBase, keyDir, publicEndpoint, _, _, _ :=
+	relayEnabled, interfacePrefix, listenPortBase, keyDir, publicEndpoint, _, _ :=
 		resolveWireGuardRelaySettings(cfg, defaultServerOptions())
 
 	if !relayEnabled {
@@ -61,7 +61,7 @@ func TestResolveWireGuardRelaySettingsPrefersExplicitPublicEndpoint(t *testing.T
 	opts := defaultServerOptions()
 	opts.nodePublicAddress = &override
 
-	_, _, _, _, publicEndpoint, _, _, _ := resolveWireGuardRelaySettings(cfg, opts)
+	_, _, _, _, publicEndpoint, _, _ := resolveWireGuardRelaySettings(cfg, opts)
 	if publicEndpoint != "wg.example.com" {
 		t.Fatalf("publicEndpoint = %q, want explicit wireguard endpoint", publicEndpoint)
 	}

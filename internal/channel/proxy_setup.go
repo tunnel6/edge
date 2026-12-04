@@ -158,14 +158,14 @@ func (m *ChannelManager) setupWireGuard(cfg *Config) error {
 			// observer itself may be ready even when this flag is false.
 			m.wireguardRelayRuntimeReady = false
 			relayCfg := &relay.Config{
-				InterfacePrefix:   cfg.WireGuardInterfacePrefix,
-				ListenPortBase:    cfg.WireGuardListenPortBase,
-				KeyDir:            cfg.WireGuardKeyDir,
-				PublicEndpoint:    cfg.WireGuardPublicEndpoint,
-				ObserveInterval:   5,
-				ForwarderStrategy: relay.ForwarderStrategy(cfg.WireGuardForwarderStrategy),
-				DefaultPeerRate:   cfg.WireGuardDefaultPeerRate,
-				DefaultPeerCeil:   cfg.WireGuardDefaultPeerCeil,
+				InterfacePrefix: cfg.WireGuardInterfacePrefix,
+				ListenPortBase:  cfg.WireGuardListenPortBase,
+				KeyDir:          cfg.WireGuardKeyDir,
+				PublicEndpoint:  cfg.WireGuardPublicEndpoint,
+				ObserveInterval: 5,
+				PcapDir:         cfg.WireGuardPcapDir,
+				DefaultPeerRate: cfg.WireGuardDefaultPeerRate,
+				DefaultPeerCeil: cfg.WireGuardDefaultPeerCeil,
 			}
 			if relayCfg.InterfacePrefix == "" {
 				relayCfg.InterfacePrefix = "wg-yat0"

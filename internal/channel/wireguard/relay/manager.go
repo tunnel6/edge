@@ -112,8 +112,8 @@ type RelayManager interface {
 type CreateInterfaceRequest struct {
 	NetworkID string
 	CIDR      string // e.g. "10.0.0.0/24", relay will take .1
-	// ObservationOnly keeps the WireGuard interface for endpoint observation
-	// but does not create per-peer UDP relay listeners.
+	// ObservationOnly keeps the observation device and the member list for
+	// endpoint learning, but never writes datagrams back out.
 	ObservationOnly bool
 }
 
@@ -121,10 +121,10 @@ type PeerConfig struct {
 	PublicKey  string
 	AssignedIP string // e.g. "10.0.0.2"
 	// Endpoint is the peer's last known UDP address (e.g. "1.2.3.4:51820").
-	// When set, the WG interface is configured with this endpoint so that
-	// the kernel can proactively initiate handshakes instead of waiting
-	// for the peer to send traffic first.  This is critical for recovery
-	// after Edge restart when the peer's NAT mapping may have expired.
+	// When set, the observation device is configured with this endpoint and
+	// the switch uses it as the initial target, so both directions work before
+	// the peer sends traffic after an Edge restart. This is critical when the
+	// peer's NAT mapping would otherwise have expired.
 	Endpoint string
 	// RelayPort is optional. Zero allocates a stable per-peer relay port.
 	RelayPort int
@@ -155,9 +155,10 @@ type ObservedEndpoint struct {
 	PublicKey            string
 	Endpoint             *net.UDPAddr
 	LastHandshakeTime    time.Time
-	// RxBytes is the total bytes received from this peer (wgctrl ReceiveBytes).
-	// Includes all WG traffic: handshake, keepalive (PK), and data packets.
-	// Logged for debugging; liveness is determined by LastHandshakeTime.
+	// RxBytes is the total bytes received from this peer (observation device
+	// ReceiveBytes). Includes all WG traffic: handshake, keepalive (PK), and
+	// data packets. Logged for debugging; liveness is determined by
+	// LastHandshakeTime.
 	RxBytes int64
 }
 
@@ -171,17 +172,16 @@ type SameNATPair struct {
 	PublicIP string // shared public IP address
 }
 
-// NetworkRuntimeInfo holds runtime forwarding and routing information
-// for an active network. Unlike database-persisted data, this reflects
-// the live state of the relay manager and its forwarder.
+// NetworkRuntimeInfo holds runtime forwarding information for an active
+// network. Unlike database-persisted data, this reflects the live state of
+// the relay manager and its per-network switch.
 type NetworkRuntimeInfo struct {
-	// InterfaceName is the Linux WG interface name (e.g. "wg-yat0-abc").
+	// InterfaceName is the logical network name (e.g. "wg-yat0-abc"). It is a
+	// label only: with the session switch no kernel interface exists.
 	InterfaceName string
-	// ForwarderStrategy is the active forwarding strategy ("kernel" or "ebpf").
+	// ForwarderStrategy is the active forwarding strategy. It is always
+	// "switch" in 1.5.0 and kept so operators can see it next to stats.
 	ForwarderStrategy string
-	// RouteTableID is the Linux routing table allocated for this network.
-	// Zero means no table is allocated.
-	RouteTableID uint32
 	// ForwarderStats holds aggregated forwarding counters.
 	ForwarderStats ForwarderStats
 	// PeerStats holds per-peer traffic counters keyed by assigned IP.
