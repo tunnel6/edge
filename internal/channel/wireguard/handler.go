@@ -323,6 +323,33 @@ func (h *WireGuardHandler) verifyNetworkOwner(networkID, userID string) error {
 	return nil
 }
 
+// isSelfIngressOnlyUpdate reports whether the session may replace memberID's
+// ingress declarations without being the network owner. The member API stays
+// owner-only for identity fields: a self-service request must replace ingress
+// prefixes only (no IP/hostname change) and must target the caller's own
+// active membership in networkID.
+func (h *WireGuardHandler) isSelfIngressOnlyUpdate(
+	ctx HandlerSession,
+	networkID, memberID, newIP, newHostname string,
+	replaceIngress bool,
+) bool {
+	if !replaceIngress || strings.TrimSpace(newIP) != "" || strings.TrimSpace(newHostname) != "" {
+		return false
+	}
+	deviceID := strings.TrimSpace(ctx.DeviceID)
+	if deviceID == "" || strings.TrimSpace(memberID) == "" {
+		return false
+	}
+	member, err := h.coordinator.GetClientMember(deviceID, networkID)
+	if err != nil || member == nil {
+		return false
+	}
+	if member.ID != memberID || member.NetworkID != networkID {
+		return false
+	}
+	return member.Status != MemberStatusRemoved && member.Status != MemberStatusLeaved
+}
+
 // Handle
 func (h *WireGuardHandler) HandleCreateNetwork(
 	ctx HandlerSession,
@@ -1763,9 +1790,15 @@ func (h *WireGuardHandler) HandleUpdateMember(
 
 	logger.Infof("handle update member: network_id=%s, member_id=%s, new_ip=%s, new_hostname=%s, replace_ingress=%t", networkID, memberID, newIP, newHostname, replaceIngress)
 
+	// The owner keeps full control. A non-owner may replace only its own ingress
+	// declarations: identity fields stay owner-written and no other member can
+	// be addressed.
 	if authErr := h.verifyNetworkOwner(networkID, ctx.UserID); authErr != nil {
-		logger.Warnf("update member denied: network=%s user=%s err=%v", networkID, ctx.UserID, authErr)
-		return authErr
+		if !h.isSelfIngressOnlyUpdate(ctx, networkID, memberID, newIP, newHostname, replaceIngress) {
+			logger.Warnf("update member denied: network=%s user=%s member=%s err=%v", networkID, ctx.UserID, memberID, authErr)
+			return authErr
+		}
+		logger.Infof("self-declared ingress update: network=%s member=%s device=%s", networkID, memberID, ctx.DeviceID)
 	}
 
 	// 省略 replace_ingress 时向量被忽略（FlatBuffers 无法区分省略与空向量）；
