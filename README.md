@@ -9,16 +9,16 @@
 
 ### Overview
 
-Edge is the edge node service in the Yat tunnel system. It serves as a standalone edge node providing:
+This repository implements the standalone OpenYAT Edge. Each Edge owns its local CA and provides:
 
 - **Certificate Bootstrap**: Local self-signed CA generation and certificate management
 - **mTLS Communication**: Mutual TLS authentication for secure client connections  
-- **Client Certificate Signing**: Sign client certificates as Edge Sub-CA
+- **Client Certificate Signing**: Sign device certificates directly with the local self-signed ML-DSA-87 CA
 - **Tunnel Management**: Handle client sessions and channel creation
 
 ### Tunnel Coordination and Actor Context (New)
 
-Edge now acts as the authoritative tunnel coordinator for subscribed clients under the same account.
+Edge now acts as the authoritative tunnel coordinator for authenticated clients connected to the same Edge.
 
 - **Edge-sourced tunnel sync**: tunnel definitions are synced from Edge (`TUNNEL_SYNC_*`, `TUNNEL_EVENT_PUSH`).
 - **Actor-aware channel state**: `ChannelInfo` now carries business actor fields:
@@ -54,74 +54,76 @@ Edge now acts as the authoritative tunnel coordinator for subscribed clients und
 
 ### Certificate Chain
 
+```text
+Edge self-signed CA (ML-DSA-87, pathLen=0)
+├── Edge TLS certificate (serverAuth + clientAuth)
+└── Device certificate (clientAuth, Edge ID, Owner/Device role, scopes)
 ```
-Edge Root CA (self-signed, local)
-    └── Edge Sub-CA
-            └── Edge TLS Certificate (server cert for tunnel)
-            └── Client Certificate (yat-fe)
-```
+
+One CA serves as both the signing authority and the pinned trust root. The
+historical `edge-sub-ca.crt` filename stores that same CA; it is not another
+intermediate. Initial enrollment uses TLS 1.3 and a verified pair/invite token;
+subsequent business sessions authenticate with the issued device certificate.
 
 ### Module Structure
 
-```
+```text
 edge/
-├── cmd/                 # CLI commands
+├── cmd/                       # Server, pairing and explicit CA migration commands
 ├── internal/
-│   ├── server/          # Edge server core
-│   ├── upstream/
-│   │   ├── certmgr/     # Certificate management (local self-signed CA)
-│   │   └── controller/  # Controller interface (no-op in standalone mode)
-│   ├── tunnel/          # Tunnel server
-│   └── channel/         # Channel management
-├── pkg/                 # Shared packages
-└── scripts/             # Deployment scripts
-```
-│   ├── session.go       # Session management
-│   └── protocol.go      # FlatBuffers protocol handler
-├── channel/             # Channel management (HTTP/TCP/WireGuard)
-├── config/              # Configuration
-└── cmd/                 # CLI commands
+│   ├── server/                # TLS sessions, enrollment, authorization and protocol
+│   ├── upstream/certmgr/      # Local self-signed CA, signing, renewal and persistence
+│   ├── auth/                  # Authentication interface reserved for OSS integration
+│   └── channel/               # HTTP/TCP/UDP/WireGuard/P2P channels
+└── pkg/config/                # Node, data directory and service configuration
 ```
 
 ### Certificate Bootstrap
 
-Edge uses local self-signed CA for certificate generation:
-
-1. Edge generates local Root CA on first start
-2. Edge Sub-CA is created for signing client certificates
-3. TLS certificates are saved locally
+1. On a new installation, Edge creates one ML-DSA-87 self-signed CA and signs its TLS leaf.
+2. Existing valid CA/key material is reused. TLS renewal or repair keeps the CA.
+3. Legacy, expired or damaged CA material requires an explicit administrator migration.
 
 ```bash
-# Start Edge
-./edge server
+./edge server start
+./edge pair generate          # One-time device pairing token
+./edge pair generate --owner  # One-time Owner pairing token
 ```
 
-#### Certificate Re-issuance
+#### CA Migration
 
-**Scenario**: Edge certificates are lost or corrupted, need to regenerate.
-
-**Solution**: Delete old certificates and restart Edge:
-
-```bash
-# Delete old certificates
-rm -rf ./certs/*
-
-# Restart Edge - new certificates will be generated
-./edge server
-```
+Stop Edge and back up its data directory, including the CA key, configuration,
+database and device identities. Then run `edge cert migrate` with the actual
+configuration/data/PID paths and `--acknowledge-repairing`; see
+[MLDSA_MIGRATION.md](MLDSA_MIGRATION.md). Restart Edge, generate fresh pairing
+tokens and re-pair clients. Migration validates and backs up certificate material
+before replacing it. Deleting certificate files is not a renewal procedure.
 
 ### Client Certificate Signing
 
-Edge uses **Local Signing Mode** (EdgeCA) for signing client certificates.
-
-Edge generates and manages its own CA hierarchy locally:
+The Edge verifies the enrollment credential or existing mTLS identity, derives
+role/scopes, and signs locally:
 
 ```go
-// EdgeCA signs client CSR locally
-signedCert, err := edgeCA.SignClientCSR(csrPEM, userID, deviceID, validity)
+signedCert, err := edgeCA.SignClientCSR(
+    csrPEM, deviceID, validity, scopes,
+    certmgr.EdgeAuthorization{EdgeID: edgeID, Role: verifiedRole},
+)
 ```
 
-**Certificate CN Format**: `user_{userID}_device_{deviceID}`
+The signed CN is `device_{deviceID}`. Edge ID, Owner/Device role and scopes are
+signed claims chosen by Edge, not privileges supplied by the CSR.
+
+### Authentication Integration
+
+The generic OAuth token parser and `internal/auth.Provider` are reservations for
+future OSS unified authentication. Parsing a token does not verify it or enable
+an identity provider. Current first enrollment accepts verified `pair:` and
+`invite:` credentials; renewal uses the existing mTLS certificate.
+
+The current SaaS mainline Edge connects to Captain for control-plane enrollment,
+SubCA issuance and OAuth credential verification. That integration is separate
+from this standalone Edge and its future OSS authentication extension.
 
 ### Hybrid TLS/mTLS Security Model
 
@@ -153,44 +155,29 @@ signedCert, err := edgeCA.SignClientCSR(csrPEM, userID, deviceID, validity)
 
 #### TLS Configuration
 
+The production certificate manager builds the TLS configuration:
+
 ```go
-tlsConfig := &tls.Config{
-    Certificates: []tls.Certificate{cert},
-    ClientCAs:    caCertPool,
-    ClientAuth:   tls.RequestClientCert,  // Optional client cert
-    MinVersion:   tls.VersionTLS12,
-    VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-        // If no client cert, skip verification (cert request allowed)
-        if len(rawCerts) == 0 {
-            return nil
-        }
-        // If has client cert, verify EKU and certificate chain
-        clientCert, _ := x509.ParseCertificate(rawCerts[0])
-        // 1. Verify EKU contains clientAuth
-        // 2. Verify chain: Client -> Edge Sub-CA -> Root CA
-        return verifyClientCert(clientCert, caCertPool, interPool)
-    },
+tlsConfig, err := certBundle.CreateTLSConfig()
+if err != nil {
+    return err
 }
 ```
+
+It selects TLS 1.3, requests an optional client certificate, and verifies every
+presented client identity against the local self-signed CA, including algorithm,
+validity, signature and clientAuth usage. An invalid presented certificate is
+rejected; only a connection without a client certificate enters enrollment.
 
 #### Connection Handling
 
-```go
-func (s *Server) handleConnection(conn net.Conn) {
-    tlsConn := conn.(*tls.Conn)
-    
-    // Extract user info from client certificate
-    userID, deviceID, err := extractUserInfo(tlsConn)
-    if err == ErrNoClientCertificate {
-        // No cert: Only allow CERT_REQUEST
-        s.handleCertRequestOnly(tlsConn)
-        return
-    }
-    
-    // Has cert: Full mTLS session with all operations
-    s.handleAuthenticatedSession(tlsConn, userID, deviceID)
-}
-```
+Without a client certificate, the tunnel accepts only framed `CERT_REQUEST`
+messages authorized by a pair/invite credential. `edge-health/1` is a separate
+TLS health-check ALPN with no business access.
+
+With a verified device certificate, Edge checks the device CN, signed Edge ID,
+Owner/Device role and scopes before accepting an authenticated session. Having
+an mTLS certificate does not grant every business operation.
 
 #### Security Benefits
 
@@ -205,24 +192,25 @@ func (s *Server) handleConnection(conn net.Conn) {
 ```yaml
 # config.yaml
 node:
-  id: ""  # Auto-generated
-
+  id: ""                        # Generated locally and persisted
+  public_address: "edge.example.com"
+data_dir: "/var/lib/edge"
 tunnel:
   listen: ":8443"
-  tls:
-    enabled: true
-    cert: "./certs/edge-tls.crt"
-    key: "./certs/edge-tls.key"
-    ca: "./certs/root-ca.crt"
 ```
+
+Managed certificate files live in `data_dir`. The certificate manager handles
+the local CA and TLS leaf; see [MLDSA_MIGRATION.md](MLDSA_MIGRATION.md) for rotation.
 
 ### Key Components
 
 | Component | Description |
 |-----------|-------------|
-| `EdgeCA` | Local certificate authority for signing client certs |
-| `CertCache` | Cache signed certificates with TTL and revocation support |
-| `Bootstrap` | Local self-signed CA generation |
+| `StandaloneBootstrap` | Create or reuse the local self-signed CA and TLS leaf |
+| `EdgeCA` | Sign TLS/device leaves and preserve signed authorization claims |
+| `PairingManager` | Generate and consume one-time Owner/Device pairing tokens |
+| `ClientCertIssuer` | Use the local EdgeCA to issue device certificates |
+| `auth.Provider` | Interface reserved for future OSS unified authentication |
 
 ---
 
@@ -235,12 +223,12 @@ Edge 是 Yat 隧道系统中的边缘节点服务。作为独立运行的边缘�
 
 - **证书引导**: 本地自签名 CA 生成和证书管理
 - **mTLS 通信**: 双向 TLS 认证确保客户端连接安全
-- **客户端证书签发**: 作为 Edge 子 CA 签发客户端证书
+- **客户端证书签发**: 使用本地 ML-DSA-87 自签 CA 直接签发设备证书
 - **隧道管理**: 处理客户端会话和通道创建
 
 ### Tunnel 协调与 Actor 上下文（新增）
 
-Edge 现在作为同账号多端的隧道协调中心，为已订阅客户端提供统一的 tunnel 状态与变更流。
+Edge 为连接到同一节点的已认证客户端协调 tunnel 状态与变更流。
 
 - **Edge 源同步**: tunnel 定义通过 Edge 的 `TUNNEL_SYNC_*` 与 `TUNNEL_EVENT_PUSH` 同步。
 - **带 Actor 的通道状态**: `ChannelInfo` 增加业务字段：
@@ -276,70 +264,70 @@ Edge 现在作为同账号多端的隧道协调中心，为已订阅客户端提
 
 ### 证书链
 
+```text
+Edge 自签 CA（ML-DSA-87、pathLen=0）
+├── Edge TLS 证书（serverAuth + clientAuth）
+└── 设备证书（clientAuth、Edge ID、Owner/Device 角色、scopes）
 ```
-Edge Root CA（本地自签名）
-    └── Edge Sub-CA（Edge 子 CA）
-            └── Edge TLS 证书（隈道服务器证书）
-            └── 客户端证书（yat-fe）
-```
+
+每个 Edge 只有一个 CA，同时用于本地签发和客户端信任固定。
+历史文件名 `edge-sub-ca.crt` 保存的就是这张自签 CA，不代表额外的中间 CA。
+首次申请使用 TLS 1.3 和已验证的配对/邀请凭据，后续业务连接使用设备证书完成 mTLS。
 
 ### 模块结构
 
-```
+```text
 edge/
-├── cmd/                 # CLI 命令
+├── cmd/                       # 服务、配对和显式 CA 迁移命令
 ├── internal/
-│   ├── server/          # Edge 服务器核心
-│   ├── upstream/
-│   │   ├── certmgr/     # 证书管理（本地自签名 CA）
-│   │   └── controller/  # 控制器接口（独立模式下为空实现）
-│   ├── tunnel/          # 隈道服务器
-│   └── channel/         # 通道管理
-├── pkg/                 # 共享包
-└── scripts/             # 部署脚本
+│   ├── server/                # TLS 会话、证书申请、授权和协议
+│   ├── upstream/certmgr/      # 本地自签 CA、签发、续期和持久化
+│   ├── auth/                  # 为 OSS 统一认证预留的认证接口
+│   └── channel/               # HTTP/TCP/UDP/WireGuard/P2P 通道
+└── pkg/config/                # 节点、数据目录和服务配置
 ```
 
 ### 证书引导流程
 
-Edge 使用本地自签名 CA 生成证书：
-
-1. Edge 首次启动时生成本地 Root CA
-2. 创建 Edge Sub-CA 用于签发客户端证书
-3. TLS 证书保存到本地
+1. 新安装在本地生成一张 ML-DSA-87 自签 CA，再签发 TLS 叶子证书。
+2. 已有有效 CA/私钥继续复用，TLS 续期或叶子修复保留 CA。
+3. 旧算法、过期或损坏的 CA 需要管理员显式迁移。
 
 ```bash
-# 启动 Edge
-./edge server
+./edge server start
+./edge pair generate          # 一次性设备配对 Token
+./edge pair generate --owner  # 一次性 Owner 配对 Token
 ```
 
-#### 证书重新签发
+#### CA 迁移
 
-**场景**：Edge 证书丢失或损坏，需要重新生成。
-
-**解决方案**：删除旧证书并重启 Edge：
-
-```bash
-# 删除旧证书
-rm -rf ./certs/*
-
-# 重启 Edge - 将生成新证书
-./edge server
-```
+先停止 Edge，备份数据目录中的 CA/私钥、配置、数据库和设备身份，再使用实际的
+config/data/pid 路径执行 `edge cert migrate --acknowledge-repairing`，详见
+[MLDSA_MIGRATION.md](MLDSA_MIGRATION.md)。重启后生成新配对 Token，让客户端重新配对。
+迁移先验证并备份整套材料，再发布新 CA。普通续期不通过删除证书来实现。
 
 ### 客户端证书签发
 
-Edge 使用**本地签发模式**（EdgeCA）签发客户端证书。
-
-Edge 在本地生成和管理自己的 CA 层级：
+Edge 验证配对/邀请凭据或已有 mTLS 身份后确定角色与 scopes，再由本地 CA 签发：
 
 ```go
-// EdgeCA 在本地签发客户端证书
-signedCert, err := edgeCA.SignClientCSR(csrPEM, userID, deviceID, validity)
+signedCert, err := edgeCA.SignClientCSR(
+    csrPEM, deviceID, validity, scopes,
+    certmgr.EdgeAuthorization{EdgeID: edgeID, Role: verifiedRole},
+)
 ```
 
-**证书 CN 格式**：
-- SaaS 模式：`user_{userID}_device_{deviceID}`
-- OSS 模式：`device_{deviceID}`（device-only 证书，无 user ID）
+签发后的 CN 为 `device_{deviceID}`。Edge ID、Owner/Device 角色和 scopes 由 Edge
+写入签名扩展，CSR 自带的主题和权限请求不能替代授权检查。
+
+### 统一认证预留
+
+通用 OAuth token 解析器和 `internal/auth.Provider` 为将来接入 OSS 统一认证预留。
+解析成功只表示语法有效，不会自动启用认证服务。当前首次签发验证 `pair:` 或 `invite:`
+凭据，续期使用已有 mTLS 身份。
+
+当前 SaaS 主线 Edge 的上游接入、SubCA 签发和 OAuth 凭据校验依赖 Captain。
+OpenYAT 的本地签发流程与未来 OSS 统一认证扩展单独维护。
 
 ### TLS/mTLS 混合安全模型
 
@@ -371,44 +359,26 @@ signedCert, err := edgeCA.SignClientCSR(csrPEM, userID, deviceID, validity)
 
 #### TLS 配置
 
+生产配置由证书管理器构建：
+
 ```go
-tlsConfig := &tls.Config{
-    Certificates: []tls.Certificate{cert},
-    ClientCAs:    caCertPool,
-    ClientAuth:   tls.RequestClientCert,  // 可选客户端证书
-    MinVersion:   tls.VersionTLS12,
-    VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-        // 如果没有客户端证书，跳过验证（允许证书申请）
-        if len(rawCerts) == 0 {
-            return nil
-        }
-        // 如果有客户端证书，验证 EKU 和证书链
-        clientCert, _ := x509.ParseCertificate(rawCerts[0])
-        // 1. 验证 EKU 包含 clientAuth
-        // 2. 验证链：客户端证书 -> Edge 子 CA -> 根 CA
-        return verifyClientCert(clientCert, caCertPool, interPool)
-    },
+tlsConfig, err := certBundle.CreateTLSConfig()
+if err != nil {
+    return err
 }
 ```
+
+配置限定 TLS 1.3，可选请求客户端证书。对已出示的客户端证书验证本地自签 CA 链、
+精确算法、有效期、签名和 clientAuth 用途。出示了无效证书会被拒绝；没有证书的
+连接才进入证书申请路径。
 
 #### 连接处理
 
-```go
-func (s *Server) handleConnection(conn net.Conn) {
-    tlsConn := conn.(*tls.Conn)
-    
-    // 从客户端证书中提取用户信息
-    userID, deviceID, err := extractUserInfo(tlsConn)
-    if err == ErrNoClientCertificate {
-        // 无证书：只允许 CERT_REQUEST
-        s.handleCertRequestOnly(tlsConn)
-        return
-    }
-    
-    // 有证书：完整的 mTLS 会话，允许所有操作
-    s.handleAuthenticatedSession(tlsConn, userID, deviceID)
-}
-```
+没有客户端证书时，tunnel 仅接受经配对或邀请凭据授权的 `CERT_REQUEST` 帧。
+`edge-health/1` 是独立的 TLS 健康检查 ALPN，不授予业务访问权。
+
+已验证设备证书的连接还须检查 device CN、签名的 Edge ID、Owner/Device 角色与
+scopes，然后进入认证会话。mTLS 身份不代表拥有所有业务权限。
 
 #### 安全优势
 
@@ -423,42 +393,44 @@ func (s *Server) handleConnection(conn net.Conn) {
 ```yaml
 # config.yaml
 node:
-  id: ""  # 从 EDGE_SECRET 自动填充
+  id: ""                        # 本地生成并持久化
+  public_address: "edge.example.com"
+data_dir: "/var/lib/edge"
 tunnel:
   listen: ":8443"
-  tls:
-    enabled: true
-    cert: "./certs/edge-tls.crt"
-    key: "./certs/edge-tls.key"
-    ca: "./certs/root-ca.crt"
 ```
+
+证书管理器在 `data_dir` 下保存并管理本地 CA 和 TLS 叶子。显式换根操作见
+[MLDSA_MIGRATION.md](MLDSA_MIGRATION.md)。
 
 ### 核心组件
 
 | 组件 | 描述 |
 |------|------|
-| `SecretBootstrap` | 使用一次性 Secret 进行初始证书注册 |
-| `EdgeCA` | 本地 CA 用于签发客户端证书 |
-| `CSRForwarder` | 将客户端 CSR 转发给 Captain 签发 |
-| `CertCache` | 证书缓存，支持 TTL 和吊销 |
-| `EmbeddedCA` | 嵌入的 Captain CA 证书，用于引导验证 |
+| `StandaloneBootstrap` | 创建或复用本地自签 CA 和 TLS 叶子 |
+| `EdgeCA` | 本地签发 TLS/设备证书，保留授权扩展 |
+| `PairingManager` | 生成并消费一次性 Owner/Device 配对 Token |
+| `ClientCertIssuer` | 使用本地 EdgeCA 签发设备证书 |
+| `auth.Provider` | 为未来 OSS 统一认证预留的接口 |
 
 ### 证书文件
 
-引导完成后，`certs/` 目录包含：
+材料保存在配置的 `data_dir`：
 
 | 文件 | 描述 |
 |------|------|
-| `edge-tls.crt` | Edge TLS 服务器证书 |
-| `edge-tls.key` | Edge TLS 私钥 |
-| `edge-sub-ca.crt` | Edge 子 CA 证书 |
-| `root-ca.crt` | 根 CA 证书 |
-| `edge-id` | Edge 节点 ID |
+| `edge-tls.crt` | Edge TLS 叶子及握手链 |
+| `edge-tls.key` | Edge TLS 私钥，PKCS#8 |
+| `edge-sub-ca.crt` | 本地自签 CA，沿用历史文件名 |
+| `edge-sub-ca.key` | 本地自签 CA 私钥，PKCS#8 |
+| `root-ca.crt` | 同一张自签 CA，供客户端固定信任 |
+
+`.pki-backup-*` 保留旧材料，`.pki-pending` 用于发布中断后的恢复；备份不会加入信任池。
 
 ### 安全特性
 
-2. **一次性 Secret**: 注册 Secret 使用后立即失效
-3. **证书链验证**: mTLS 连接强制验证完整证书链
-4. **EKU 校验**: 客户端证书必须包含 `clientAuth` 扩展密钥用途
-5. **证书吊销**: 支持 CRL 订阅和本地吊销缓存
-
+- 业务操作要求经过验证的设备 mTLS 身份，并检查 Edge ID、角色和 scopes。
+- 首次签发需要有效配对或邀请凭据；一次性配对 Token 的角色由 Edge 生成时确定。
+- ML-DSA-87、TLS 1.3，签名与证书用途同时检查。
+- 私钥按 0600 保存，完整新材料验证后发布，并保留恢复备份。
+- 普通叶子续期保留信任根，CA 换根需要显式操作和重新配对。

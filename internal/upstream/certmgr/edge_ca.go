@@ -1,9 +1,9 @@
 package certmgr
 
 import (
+	"bytes"
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -88,7 +88,7 @@ func ReadEdgeAuthorization(cert *x509.Certificate, edgeID string) (EdgeAuthoriza
 }
 
 type EdgeCA struct {
-	subCAKey  crypto.PrivateKey
+	subCAKey  crypto.Signer
 	subCACert *x509.Certificate
 	rootCert  *x509.Certificate
 }
@@ -101,11 +101,18 @@ func NewEdgeCA(subCAKeyPEM, subCACertPEM, rootCertPEM []byte) (*EdgeCA, error) {
 		return nil, fmt.Errorf("failed to decode sub-CA key PEM")
 	}
 
-	subCAKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	parsed, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
 	if err != nil {
 		return nil, fmt.Errorf("parse sub-CA key: %w", err)
 	}
 
+	subCAKey, ok := parsed.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("CA key is not a signer")
+	}
+	if err := RequireMLDSA87(subCAKey.Public()); err != nil {
+		return nil, err
+	}
 	// Parse
 	subCACert, err := parseCertPEM(subCACertPEM)
 	if err != nil {
@@ -121,6 +128,24 @@ func NewEdgeCA(subCAKeyPEM, subCACertPEM, rootCertPEM []byte) (*EdgeCA, error) {
 	rootCert, err := parseCertPEM(rootCertPEM)
 	if err != nil {
 		return nil, fmt.Errorf("parse root cert: %w", err)
+	}
+
+	// OpenYAT has one self-signed Edge CA, not a Captain-issued intermediate.
+	if !bytes.Equal(subCACert.Raw, rootCert.Raw) {
+		return nil, fmt.Errorf("OpenYAT requires the same self-signed CA for signing and trust")
+	}
+	if !IsMLDSA87(rootCert) || !rootCert.BasicConstraintsValid || !rootCert.IsCA || rootCert.KeyUsage&x509.KeyUsageCertSign == 0 || !rootCert.MaxPathLenZero {
+		return nil, fmt.Errorf("OpenYAT CA must be ML-DSA-87 with pathLen=0; run edge cert migrate while stopped")
+	}
+	pub, err := x509.MarshalPKIXPublicKey(subCAKey.Public())
+	if err != nil || !bytes.Equal(pub, rootCert.RawSubjectPublicKeyInfo) {
+		return nil, fmt.Errorf("CA certificate/key mismatch")
+	}
+	if err := rootCert.CheckSignatureFrom(rootCert); err != nil {
+		return nil, fmt.Errorf("CA self signature: %w", err)
+	}
+	if time.Now().Before(rootCert.NotBefore) || !time.Now().Before(rootCert.NotAfter) {
+		return nil, fmt.Errorf("CA is outside validity period; explicit CA rotation is required")
 	}
 
 	logger.Info("EdgeCA initialized",
@@ -151,12 +176,19 @@ func (ca *EdgeCA) SignClientCSR(csrPEM []byte, deviceID string, validity time.Du
 		return nil, fmt.Errorf("invalid CSR signature: %w", err)
 	}
 
+	if err := RequireMLDSA87(csr.PublicKey); err != nil {
+		return nil, err
+	}
 	serialNumber, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
 		return nil, fmt.Errorf("generate serial number: %w", err)
 	}
 
 	now := time.Now()
+	expiry, err := ca.leafExpiry(validity)
+	if err != nil {
+		return nil, err
+	}
 	template := &x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
@@ -165,8 +197,8 @@ func (ca *EdgeCA) SignClientCSR(csrPEM []byte, deviceID string, validity time.Du
 			Country:      []string{"CN"},
 		},
 		NotBefore:             now,
-		NotAfter:              now.Add(validity),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		NotAfter:              expiry,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  false,
@@ -203,18 +235,7 @@ func (ca *EdgeCA) SignClientCSR(csrPEM []byte, deviceID string, validity time.Du
 		Bytes: certDER,
 	})
 
-	// Build
-	subCACertPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: ca.subCACert.Raw,
-	})
-
-	rootCertPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: ca.rootCert.Raw,
-	})
-
-	chainPEM := append(append(certPEM, subCACertPEM...), rootCertPEM...)
+	chainPEM := certPEM
 
 	logger.Info("client certificate signed locally",
 		"device_id", deviceID,
@@ -272,7 +293,7 @@ type ServerCertResult struct {
 // SignServerCert 签发 Edge TLS 服务器证书
 func (ca *EdgeCA) SignServerCert(req *ServerCertRequest) (*ServerCertResult, error) {
 	// 1. 生成新的密钥对
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privateKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		return nil, fmt.Errorf("generate private key: %w", err)
 	}
@@ -325,6 +346,10 @@ func (ca *EdgeCA) SignServerCert(req *ServerCertRequest) (*ServerCertResult, err
 	}
 
 	now := time.Now()
+	expiry, err := ca.leafExpiry(validity)
+	if err != nil {
+		return nil, err
+	}
 	template := &x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
@@ -333,8 +358,8 @@ func (ca *EdgeCA) SignServerCert(req *ServerCertRequest) (*ServerCertResult, err
 			Country:      []string{"CN"},
 		},
 		NotBefore:             now,
-		NotAfter:              now.Add(validity),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		NotAfter:              expiry,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  false,
@@ -343,7 +368,7 @@ func (ca *EdgeCA) SignServerCert(req *ServerCertRequest) (*ServerCertResult, err
 	}
 
 	// 5. 使用 Sub-CA 签发证书
-	certDER, err := x509.CreateCertificate(rand.Reader, template, ca.subCACert, &privateKey.PublicKey, ca.subCAKey)
+	certDER, err := x509.CreateCertificate(rand.Reader, template, ca.subCACert, privateKey.Public(), ca.subCAKey)
 	if err != nil {
 		return nil, fmt.Errorf("create certificate: %w", err)
 	}
@@ -355,25 +380,16 @@ func (ca *EdgeCA) SignServerCert(req *ServerCertRequest) (*ServerCertResult, err
 	})
 
 	// 7. 编码私钥
-	keyDER, err := x509.MarshalECPrivateKey(privateKey)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(privateKey)
 	if err != nil {
 		return nil, fmt.Errorf("marshal private key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "EC PRIVATE KEY",
+		Type:  "PRIVATE KEY",
 		Bytes: keyDER,
 	})
 
-	// 8. 构建完整证书链
-	subCACertPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: ca.subCACert.Raw,
-	})
-	rootCertPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: ca.rootCert.Raw,
-	})
-	chainPEM := append(append(certPEM, subCACertPEM...), rootCertPEM...)
+	chainPEM := certPEM
 
 	logger.Infof("server certificate signed locally, edge_id: %s ,serial: %s, dns_names: %v, expires: %s", req.EdgeID, serialNumber.String(), dnsNames, template.NotAfter)
 
@@ -388,3 +404,20 @@ func (ca *EdgeCA) SignServerCert(req *ServerCertRequest) (*ServerCertResult, err
 
 // buildClientCertCN binds the certificate to its device identity.
 func buildClientCertCN(deviceID string) string { return fmt.Sprintf("device_%s", deviceID) }
+
+func (ca *EdgeCA) leafExpiry(validity time.Duration) (time.Time, error) {
+	if validity <= 0 {
+		return time.Time{}, fmt.Errorf("validity must be positive")
+	}
+	now := time.Now()
+	if now.Before(ca.subCACert.NotBefore) || !now.Before(ca.subCACert.NotAfter) || !now.Before(ca.rootCert.NotAfter) {
+		return time.Time{}, fmt.Errorf("CA is outside validity period")
+	}
+	expiry := now.Add(validity)
+	for _, c := range []*x509.Certificate{ca.subCACert, ca.rootCert} {
+		if c.NotAfter.Before(expiry) {
+			expiry = c.NotAfter
+		}
+	}
+	return expiry, nil
+}

@@ -425,22 +425,9 @@ func (e *EdgeServer) ensureCertificates() error {
 	msg := i18n.Msg()
 	logger.Info(msg.CheckingCertificateStatus)
 
-	dataDir := e.config.GetDataDir()
-	// Distinguish between full bootstrap and local TLS leaf regeneration.
-	needsLocalTLSCertificate := certmgr.NeedsTLSCertificate(dataDir)
-	needsBootstrap := certmgr.NeedsCertificate(dataDir) && !needsLocalTLSCertificate
-
-	if needsBootstrap {
-		logger.Info(msg.CertMissingOrExpiredBootstrap)
-	}
-	if needsBootstrap || needsLocalTLSCertificate {
-		if needsLocalTLSCertificate {
-			logger.Warn("TLS certificate missing or invalid, attempting local regeneration")
-		}
-		if err := e.runBootstrap(); err != nil {
-			// Bootstrap 失败，直接返回致命错误（调用方应退出程序）
-			return &FatalBootstrapError{Err: err}
-		}
+	// Startup must run local CA policy even for a time-valid legacy identity.
+	if err := e.runBootstrap(); err != nil {
+		return &FatalBootstrapError{Err: err}
 	}
 
 	// Load certificate bundle (once)

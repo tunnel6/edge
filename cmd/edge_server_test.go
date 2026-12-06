@@ -1,8 +1,7 @@
 package cmd
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -66,9 +65,9 @@ func TestEnsureCertificatesRegeneratesMissingTLSCertificate(t *testing.T) {
 func writeTestCAFiles(t *testing.T, dir string) {
 	t.Helper()
 
-	rootCertPEM, rootCert, rootKey := createTestCA(t, "Yat Root CA", nil, nil, 1)
-	subCACertPEM, _, subCAKey := createTestCA(t, "Yat Edge Sub CA", rootCert, rootKey, 2)
-	subCAKeyPEM := marshalECPrivateKey(t, subCAKey)
+	rootCertPEM, _, rootKey := createTestCA(t, "OpenYAT local CA", nil, nil, 1)
+	subCACertPEM := rootCertPEM
+	subCAKeyPEM := marshalECPrivateKey(t, rootKey)
 
 	if err := os.WriteFile(filepath.Join(dir, "root-ca.crt"), rootCertPEM, 0644); err != nil {
 		t.Fatalf("write root CA cert: %v", err)
@@ -85,12 +84,12 @@ func createTestCA(
 	t *testing.T,
 	commonName string,
 	parent *x509.Certificate,
-	parentKey *ecdsa.PrivateKey,
+	parentKey *mldsa.PrivateKey,
 	serial int64,
-) ([]byte, *x509.Certificate, *ecdsa.PrivateKey) {
+) ([]byte, *x509.Certificate, *mldsa.PrivateKey) {
 	t.Helper()
 
-	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
@@ -107,7 +106,7 @@ func createTestCA(
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-		MaxPathLenZero:        false,
+		MaxPathLenZero:        true,
 	}
 
 	issuer := parent
@@ -117,7 +116,7 @@ func createTestCA(
 		issuerKey = privKey
 	}
 
-	der, err := x509.CreateCertificate(rand.Reader, template, issuer, &privKey.PublicKey, issuerKey)
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer, privKey.Public(), issuerKey)
 	if err != nil {
 		t.Fatalf("create certificate: %v", err)
 	}
@@ -132,15 +131,15 @@ func createTestCA(
 	return certPEM, cert, privKey
 }
 
-func marshalECPrivateKey(t *testing.T, key *ecdsa.PrivateKey) []byte {
+func marshalECPrivateKey(t *testing.T, key *mldsa.PrivateKey) []byte {
 	t.Helper()
 
-	der, err := x509.MarshalECPrivateKey(key)
+	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		t.Fatalf("marshal EC private key: %v", err)
 	}
 	return pem.EncodeToMemory(&pem.Block{
-		Type:  "EC PRIVATE KEY",
+		Type:  "PRIVATE KEY",
 		Bytes: der,
 	})
 }

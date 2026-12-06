@@ -132,16 +132,29 @@ func initSchema(db *sql.DB) error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
-	// if _, err := db.Exec(`ALTER TABLE wg_members ADD COLUMN hostname TEXT NOT NULL DEFAULT ''`); err != nil &&
-	// 	!strings.Contains(err.Error(), "duplicate column name") {
-	// 	return fmt.Errorf("migrate wg_members.hostname: %w", err)
-	// }
-	// // Older versions populated endpoint from control/session addresses. Without
-	// // an observation timestamp those values are not verified WG UDP endpoints.
-	// // Relay members instead publish a configured listener and must be retained.
-	// if _, err := db.Exec(`UPDATE wg_members SET endpoint = '' WHERE is_relay = 0 AND COALESCE(observed_at, 0) = 0 AND COALESCE(endpoint, '') != ''`); err != nil {
-	// 	return fmt.Errorf("clear unverified legacy member endpoints: %w", err)
-	// }
+	if _, err := db.Exec(`ALTER TABLE wg_members ADD COLUMN hostname TEXT NOT NULL DEFAULT ''`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("migrate wg_members.hostname: %w", err)
+	}
+	// Columns absent in historical OpenYAT databases must be added before
+	// snapshot queries. Seed relay identity only when adding the column.
+	if _, err := db.Exec(`ALTER TABLE wg_members ADD COLUMN observed_at INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("migrate wg_members.observed_at: %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE wg_members ADD COLUMN is_relay INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migrate wg_members.is_relay: %w", err)
+		}
+	} else {
+		if _, err := db.Exec(`UPDATE wg_members SET is_relay = 1 WHERE member_id = 'relay-' || network_id`); err != nil {
+			return err
+		}
+	}
+	// Endpoints without observation evidence cannot describe client WG UDP
+	// addresses. The configured relay listener is deliberately preserved.
+	if _, err := db.Exec(`UPDATE wg_members SET endpoint = '' WHERE is_relay = 0 AND COALESCE(observed_at, 0) = 0 AND COALESCE(endpoint, '') != ''`); err != nil {
+		return fmt.Errorf("clear unverified legacy member endpoints: %w", err)
+	}
 
 	// Migrate: add lan_endpoint column if missing (upgrade from older builds).
 	if _, err := db.Exec(`ALTER TABLE wg_members ADD COLUMN lan_endpoint TEXT NOT NULL DEFAULT ''`); err != nil &&

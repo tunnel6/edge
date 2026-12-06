@@ -2,7 +2,7 @@ package certmgr
 
 import (
 	"fmt"
-	"time"
+	"github.com/google/uuid"
 
 	"icool.io/yat/edge/pkg/config"
 	logger "icool.io/yat/edge/pkg/log"
@@ -13,10 +13,19 @@ import (
 func (m *Manager) bootstrap() (*CertificateBundle, error) {
 	edgeID := m.config.NodeID
 	if edgeID == "" {
-		// Generate a deterministic edge ID if not configured
-		edgeID = fmt.Sprintf("edge-%d", time.Now().UnixNano()%100000)
-		logger.Infof("[oss] no node_id configured, generated: %s", edgeID)
+		edgeID, _ = config.LoadEdgeID(m.config.CertDir)
 	}
+	if edgeID == "" {
+		id, err := uuid.NewRandom()
+		if err != nil {
+			return nil, err
+		}
+		edgeID = id.String()
+		if err := config.SaveEdgeID(m.config.CertDir, edgeID); err != nil {
+			return nil, err
+		}
+	}
+	m.config.NodeID = edgeID
 
 	cfg := &StandaloneBootstrapConfig{
 		EdgeID:        edgeID,
@@ -55,7 +64,7 @@ func (m *Manager) bootstrap() (*CertificateBundle, error) {
 	// Initialize EdgeCA from the single CA
 	edgeCA, err := NewEdgeCA(result.CAKeyPEM, result.CACertPEM, result.CACertPEM)
 	if err != nil {
-		logger.Warnf("[oss] failed to initialize EdgeCA: %v", err)
+		return nil, fmt.Errorf("initialize local EdgeCA: %w", err)
 	} else {
 		bundle.edgeCA = edgeCA
 	}

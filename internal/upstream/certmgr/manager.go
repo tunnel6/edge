@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -38,54 +37,22 @@ func NewManager(cfg *ManagerConfig) *Manager {
 }
 
 func (m *Manager) EnsureCertificate(ctx context.Context) (*CertificateBundle, error) {
-	// Check existing certificates
-	if !NeedsCertificate(m.config.CertDir) {
-		logger.Info("using existing certificates")
-		bundle, err := m.LoadCertificateBundle()
-		if err != nil {
+	// Bootstrap reuses the existing CA and renews only the leaf. Legacy or
+	// damaged CA material is an explicit migration/repair, never a new root.
+	bundle, err := m.bootstrap()
+	if err != nil {
+		return nil, err
+	}
+	if reason := m.tlsSANMismatchReason(bundle); reason != "" || bundle.NeedsRenewal(m.renewBefore()) {
+		if err := m.renewTLSCertificate(bundle); err != nil {
 			return nil, err
 		}
-		// Check whether TLS SAN still matches runtime address/domain config.
-		if reason := m.tlsSANMismatchReason(bundle); reason != "" {
-			logger.Warnf("TLS certificate SAN mismatch detected (%s), attempting certificate refresh", reason)
-			if err := m.renewTLSCertificate(bundle); err != nil {
-				logger.Warnf("local TLS certificate refresh failed: %v", err)
-				if err := m.forceBootstrapCertificate(ctx); err != nil {
-					logger.Warnf("local TLS certificate regeneration failed: %v", err)
-				} else {
-					return m.LoadCertificateBundle()
-				}
-			} else {
-				return m.LoadCertificateBundle()
-			}
-		}
-		// 检查 TLS 证书是否需要续期
-		if bundle.NeedsRenewal(m.renewBefore()) {
-			logger.Info("TLS certificate needs renewal, attempting local renewal")
-			if err := m.renewTLSCertificate(bundle); err != nil {
-				logger.Warnf("local TLS certificate renewal failed: %v", err)
-				// 续期失败不阻塞，继续使用现有证书
-			} else {
-				// 重新加载证书
-				return m.LoadCertificateBundle()
-			}
-		}
-		// 检查 SubCA 是否需要轮换（到期前 30 天）
-		if bundle.SubCACert != nil && time.Until(bundle.SubCACert.NotAfter) < m.subCARenewBefore() {
-			logger.Infof("Sub-CA certificate expiring soon (expires: %s), regenerating local CA material",
-				bundle.SubCACert.NotAfter.Format(time.RFC3339))
-			if err := m.forceBootstrapCertificate(ctx); err != nil {
-				logger.Warnf("local Sub-CA rotation failed: %v", err)
-				// 不阻塞，继续使用现有证书
-			} else {
-				return m.LoadCertificateBundle()
-			}
-		}
-		return bundle, nil
+		return m.LoadCertificateBundle()
 	}
-
-	// Bootstrap required - uses standalone self-signed CA generation
-	return m.bootstrap()
+	if time.Until(bundle.RootCACert.NotAfter) < defaultSubCARenewBefore {
+		logger.Warn("local CA expires soon; schedule edge cert migrate and re-pair clients")
+	}
+	return bundle, nil
 }
 
 // signTLSCertificateLocally 使用 Sub-CA 本地签发 TLS 证书
@@ -107,15 +74,8 @@ func (m *Manager) signTLSCertificateLocally(bundle *CertificateBundle, edgeID, p
 		return fmt.Errorf("sign server cert: %w", err)
 	}
 
-	// 保存证书和私钥
-	tlsCertPath := filepath.Join(m.config.CertDir, "edge-tls.crt")
-	tlsKeyPath := filepath.Join(m.config.CertDir, "edge-tls.key")
-
-	if err := writeFileAtomic(tlsCertPath, result.ChainPEM, 0644); err != nil {
-		return fmt.Errorf("write TLS cert: %w", err)
-	}
-	if err := writeFileAtomic(tlsKeyPath, result.KeyPEM, 0600); err != nil {
-		return fmt.Errorf("write TLS key: %w", err)
+	if err := publishTLSRenewal(m.config.CertDir, bundle, result); err != nil {
+		return err
 	}
 
 	logger.Infof("TLS certificate signed locally, serial: %s, expires: %v", result.SerialNumber, result.ExpiresAt)
@@ -158,15 +118,8 @@ func (m *Manager) renewTLSCertificate(bundle *CertificateBundle) error {
 		return fmt.Errorf("sign server cert: %w", err)
 	}
 
-	// 保存证书和私钥
-	tlsCertPath := filepath.Join(m.config.CertDir, "edge-tls.crt")
-	tlsKeyPath := filepath.Join(m.config.CertDir, "edge-tls.key")
-
-	if err := writeFileAtomic(tlsCertPath, result.ChainPEM, 0644); err != nil {
-		return fmt.Errorf("write TLS cert: %w", err)
-	}
-	if err := writeFileAtomic(tlsKeyPath, result.KeyPEM, 0600); err != nil {
-		return fmt.Errorf("write TLS key: %w", err)
+	if err := publishTLSRenewal(m.config.CertDir, bundle, result); err != nil {
+		return err
 	}
 
 	logger.Infof("TLS certificate renewed locally, serial: %s, expires: %v", result.SerialNumber, result.ExpiresAt)

@@ -2,11 +2,13 @@ package certmgr
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 )
 
-// loadLocalCertificates
+// loadLocalCertificates 加载本地证书
+// 支持两种模式:
+// 1. 完整模式: TLS 证书 + Sub-CA + Root CA
+// 2. Sub-CA 模式: 只有 Sub-CA + Root CA (TLS 证书待本地签发)
 func loadLocalCertificates(certDir string) (*CertificateBundle, error) {
 	tlsCertPath := filepath.Join(certDir, "edge-tls.crt")
 	tlsKeyPath := filepath.Join(certDir, "edge-tls.key")
@@ -14,28 +16,15 @@ func loadLocalCertificates(certDir string) (*CertificateBundle, error) {
 	subCAKeyPath := filepath.Join(certDir, "edge-sub-ca.key")
 	rootCACertPath := filepath.Join(certDir, "root-ca.crt")
 
-	subCACertPEM, err := os.ReadFile(subCACertPath)
+	material, err := readCertificateMaterial(certDir)
 	if err != nil {
-		return nil, fmt.Errorf("read sub CA cert: %w", err)
+		return nil, err
 	}
-	rootCACertPEM, err := os.ReadFile(rootCACertPath)
-	if err != nil {
-		return nil, fmt.Errorf("read root CA cert: %w", err)
-	}
+	subCACertPEM, subCAKeyPEM := material["edge-sub-ca.crt"], material["edge-sub-ca.key"]
+	rootCACertPEM := material["root-ca.crt"]
+	tlsCertPEM, tlsKeyPEM := material["edge-tls.crt"], material["edge-tls.key"]
 
-	var subCAKeyPEM []byte
-	if data, err := os.ReadFile(subCAKeyPath); err == nil {
-		subCAKeyPEM = data
-	}
-
-	var tlsCertPEM, tlsKeyPEM []byte
-	if data, err := os.ReadFile(tlsCertPath); err == nil {
-		tlsCertPEM = data
-	}
-	if data, err := os.ReadFile(tlsKeyPath); err == nil {
-		tlsKeyPEM = data
-	}
-
+	// 解析 Sub-CA 和 Root CA
 	subCACert, err := parseCertPEM(subCACertPEM)
 	if err != nil {
 		return nil, fmt.Errorf("parse sub CA cert: %w", err)

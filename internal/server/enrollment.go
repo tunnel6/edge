@@ -7,6 +7,8 @@ import (
 
 // enrollmentCredential has one wire representation shared by every client.
 // Supported schemes are selected by the server; client input never supplies privileges.
+// OAuth syntax is reserved for future OSS unified authentication. Parsing it
+// does not enable a provider: current standalone issuance authorizes pair/invite.
 type enrollmentCredential struct {
 	scheme   string
 	provider string
